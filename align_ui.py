@@ -7,6 +7,7 @@ or double-click `启动图像对齐工具.bat`.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import traceback
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -40,6 +42,7 @@ from PySide6.QtWidgets import (
     QGraphicsSimpleTextItem,
     QGraphicsView,
     QGroupBox,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -53,6 +56,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -740,6 +745,7 @@ class AlignMainWindow(QMainWindow):
         self._mask_history: List[str] = []
         self.roi_crop_box: Optional[Box] = None
         self.result: Optional[AlignmentResult] = None
+        self._quality_current = False
         self.view_mode: str = "raw"  # "raw" | "aligned" | "anaglyph"
         self.worker: Optional[AlignWorker] = None
 
@@ -848,6 +854,15 @@ class AlignMainWindow(QMainWindow):
         row_top.addWidget(btn_clear)
         v.addLayout(row_top)
 
+        project_row = QHBoxLayout()
+        self.open_project_btn = QPushButton("打开项目...")
+        self.save_project_btn = QPushButton("保存项目...")
+        self.open_project_btn.clicked.connect(self._open_project)
+        self.save_project_btn.clicked.connect(self._save_project)
+        project_row.addWidget(self.open_project_btn)
+        project_row.addWidget(self.save_project_btn)
+        v.addLayout(project_row)
+
         self.file_list = QListWidget()
         self.file_list.setMinimumHeight(115)
         self.file_list.setMaximumHeight(150)
@@ -869,6 +884,169 @@ class AlignMainWindow(QMainWindow):
         row_ops.addWidget(btn_rm)
         v.addLayout(row_ops)
         return grp
+
+    def _save_project(self) -> None:
+        if not self.image_paths:
+            QMessageBox.information(self, "保存项目", "请先导入图像序列。")
+            return
+        project_path, _ = QFileDialog.getSaveFileName(
+            self, "保存对齐项目", str(Path(self.image_paths[0]).parent / "alignment_project.json"),
+            "LandslideAligner 项目 (*.json)",
+        )
+        if not project_path:
+            return
+        project_file = Path(project_path)
+        entries = []
+        for image_path in self.image_paths:
+            image = Path(image_path).resolve()
+            try:
+                value = image.relative_to(project_file.parent.resolve()).as_posix()
+                relative = True
+            except ValueError:
+                value, relative = str(image), False
+            entries.append({"path": value, "relative": relative})
+        payload = {
+            "format": "LandslideAlignerProject", "version": 1,
+            "images": entries, "ref_index": self.ref_index,
+            "subject_polygon": self.subject_poly,
+            "sensor_mask_polygons": self.sensor_mask_polys,
+            "scene_mask_polygons": self.scene_mask_polys,
+            "roi_crop_box": self.roi_crop_box,
+            "settings": {
+                "mode": self.mode_combo.currentData(), "f_init": self.spin_f.value(),
+                "k1_init": self.spin_k1.value(), "k2_init": self.spin_k2.value(),
+                "output_dir": self.out_edit.text(), "export_format": self.fmt_combo.currentData(),
+                "export_roi": self.chk_roi.isChecked(), "export_full": self.chk_full.isChecked(),
+                "export_anaglyph": self.chk_ana.isChecked(), "export_gif": self.chk_gif.isChecked(),
+            },
+        }
+        try:
+            project_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
+            return
+        self.append_log(f"项目已保存：{project_file}")
+
+    def _open_project(self) -> None:
+        project_path, _ = QFileDialog.getOpenFileName(
+            self, "打开对齐项目", str(Path(__file__).resolve().parent),
+            "LandslideAligner 项目 (*.json)",
+        )
+        if not project_path:
+            return
+        project_file = Path(project_path)
+        try:
+            payload = json.loads(project_file.read_text(encoding="utf-8"))
+            if payload.get("format") != "LandslideAlignerProject" or payload.get("version") != 1:
+                raise ValueError("项目格式或版本不受支持。")
+            entries = payload["images"]
+            if not isinstance(entries, list) or len(entries) < 2:
+                raise ValueError("项目至少需要包含两张图像。")
+            paths, missing = [], []
+            for entry in entries:
+                stored = Path(entry["path"])
+                resolved = project_file.parent / stored if entry.get("relative") else stored
+                if not resolved.is_file() and stored.is_absolute() and stored.is_file():
+                    resolved = stored
+                if not resolved.is_file():
+                    missing.append(str(resolved))
+                paths.append(str(resolved.resolve()))
+            if missing:
+                raise ValueError("以下项目图像不存在：\n" + "\n".join(missing[:8]))
+            settings = payload["settings"]
+            ref_index = int(payload["ref_index"])
+            if not 0 <= ref_index < len(paths):
+                raise ValueError("参考帧序号超出图像列表范围。")
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(self, "项目无法打开", str(exc))
+            return
+
+        self.load_paths(paths, append=False)
+        self.ref_index = ref_index
+        subject = payload.get("subject_polygon")
+        self.subject_poly = normalize_polygon(subject, *self.orig_size) if subject else None
+        self.sensor_mask_polys = [
+            normalized for polygon in payload.get("sensor_mask_polygons", [])
+            if (normalized := normalize_polygon(polygon, *self.orig_size)) is not None
+        ]
+        self.scene_mask_polys = [
+            normalized for polygon in payload.get("scene_mask_polygons", [])
+            if (normalized := normalize_polygon(polygon, *self.orig_size)) is not None
+        ]
+        self._mask_history = ["sensor"] * len(self.sensor_mask_polys) + ["scene"] * len(self.scene_mask_polys)
+        roi = payload.get("roi_crop_box")
+        self.roi_crop_box = normalize_box(roi, *self.orig_size) if roi else None
+        mode_index = self.mode_combo.findData(settings.get("mode", "3d_surface"))
+        if mode_index >= 0:
+            self.mode_combo.setCurrentIndex(mode_index)
+        self.spin_f.setValue(float(settings.get("f_init", 0.0)))
+        self.spin_k1.setValue(float(settings.get("k1_init", -0.09)))
+        self.spin_k2.setValue(float(settings.get("k2_init", 0.005)))
+        self.out_edit.setText(str(settings.get("output_dir", "")))
+        fmt_index = self.fmt_combo.findData(settings.get("export_format", "png"))
+        if fmt_index >= 0:
+            self.fmt_combo.setCurrentIndex(fmt_index)
+        self.chk_roi.setChecked(bool(settings.get("export_roi", True)))
+        self.chk_full.setChecked(bool(settings.get("export_full", True)))
+        self.chk_ana.setChecked(bool(settings.get("export_anaglyph", True)))
+        self.chk_gif.setChecked(bool(settings.get("export_gif", False)))
+        self._refresh_list()
+        self._refresh_overlays()
+        self._update_canvas(fit=True)
+        self._invalidate_quality()
+        self.append_log(f"项目已打开：{project_file}")
+
+    def _invalidate_quality(self, *_args) -> None:
+        self._quality_current = False
+        if hasattr(self, "quality_btn"):
+            self.quality_btn.setEnabled(False)
+
+    def _show_quality_diagnostics(self) -> None:
+        if not self.result or not self._quality_current:
+            return
+        metrics = self.result.per_frame_metrics
+        counts = [row.get("n_static_obs", 0) for row in metrics if not row.get("is_ref")]
+        median_count = float(np.median(counts)) if counts else 0.0
+        is_2d = self.result.mode_used == "2d_homography"
+        headers = ["图像", "静态点/内点", "中位误差 (px)", "RMSE (px)", "粗位移 (dx, dy)", "诊断"]
+        dialog = QDialog(self)
+        dialog.setWindowTitle("配准质量诊断")
+        dialog.resize(900, 440)
+        layout = QVBoxLayout(dialog)
+        table = QTableWidget(len(metrics), len(headers), dialog)
+        table.setHorizontalHeaderLabels(headers)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        for row_index, row in enumerate(metrics):
+            count = int(row.get("n_static_obs", 0))
+            median_error = float(row.get("h_median_px", 0.0) if is_2d else row.get("ba_median_px", 0.0))
+            rmse = float(row.get("h_rmse_px", 0.0) if is_2d else row.get("ba_rmse_px", 0.0))
+            if is_2d:
+                matches = int(row.get("n_static_matches", count))
+                ratio = float(row.get("static_inlier_ratio", 1.0 if row.get("is_ref") else 0.0))
+                attention = not row.get("is_ref") and (count < 30 or ratio < 0.35 or median_error > 2.5)
+                count_text = f"{count} / {matches} ({ratio:.0%})"
+                reason = f"规则：内点少于 30、内点比例低于 35% 或中位误差高于 2.5 px。当前 {count}/{matches}，比例 {ratio:.0%}。"
+            else:
+                attention = not row.get("is_ref") and (
+                    median_error > 2.5 or (median_count > 0 and count < median_count * 0.5)
+                )
+                count_text = str(count)
+                reason = f"规则：中位误差高于 2.5 px 或观测数低于非参考帧中位数的一半。当前 BA 观测 {count} 个，中位数 {median_count:.0f} 个。"
+            status = "参考帧" if row.get("is_ref") else ("建议检查" if attention else "正常")
+            values = [
+                row["name"], count_text, f"{median_error:.3f}", f"{rmse:.3f}",
+                f"{row.get('coarse_shift_dx', 0.0):+.1f}, {row.get('coarse_shift_dy', 0.0):+.1f}", status,
+            ]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 5:
+                    item.setToolTip(reason if attention else "本帧未触发当前诊断规则。")
+                table.setItem(row_index, column, item)
+        layout.addWidget(table)
+        dialog.exec()
 
     def _build_boxes_group(self) -> QGroupBox:
         grp = QGroupBox("2. 区域框选（参考帧：矩形拖拽 / 手动多边形）")
@@ -1025,6 +1203,13 @@ class AlignMainWindow(QMainWindow):
         self.chk_gif.setChecked(False)
         for chk in (self.chk_roi, self.chk_full, self.chk_ana, self.chk_gif):
             v.addWidget(chk)
+            chk.toggled.connect(self._invalidate_quality)
+        self.mode_combo.currentIndexChanged.connect(self._invalidate_quality)
+        self.fmt_combo.currentIndexChanged.connect(self._invalidate_quality)
+        self.spin_f.valueChanged.connect(self._invalidate_quality)
+        self.spin_k1.valueChanged.connect(self._invalidate_quality)
+        self.spin_k2.valueChanged.connect(self._invalidate_quality)
+        self.out_edit.textChanged.connect(self._invalidate_quality)
         return grp
 
     def _build_run_group(self) -> QGroupBox:
@@ -1040,6 +1225,10 @@ class AlignMainWindow(QMainWindow):
         self.open_btn.setEnabled(False)
         self.open_btn.clicked.connect(self._open_output_dir)
         v.addWidget(self.open_btn)
+        self.quality_btn = QPushButton("配准质量诊断")
+        self.quality_btn.setEnabled(False)
+        self.quality_btn.clicked.connect(self._show_quality_diagnostics)
+        v.addWidget(self.quality_btn)
         return grp
 
     def _build_preview_toolbar(self) -> QHBoxLayout:
@@ -1143,6 +1332,7 @@ class AlignMainWindow(QMainWindow):
         self.load_paths(files, append=False)
 
     def load_paths(self, paths: List[str], append: bool = False) -> None:
+        self._invalidate_quality()
         if append:
             existing = set(self.image_paths)
             new_paths = [p for p in paths if p not in existing]
@@ -1195,6 +1385,7 @@ class AlignMainWindow(QMainWindow):
         self.status_label.setText("已清空列表")
 
     def _clear_result(self) -> None:
+        self._invalidate_quality()
         self.result = None
         self._aligned_cache.clear()
         self._anaglyph_cache.clear()
@@ -1292,6 +1483,7 @@ class AlignMainWindow(QMainWindow):
             self.status_label.setText("多边形绘制：左键加点，点击首点/双击/右键/Enter 闭合，Backspace 撤点，Esc 取消。")
 
     def _on_polygon_drawn(self, mode: str, poly: Polygon) -> None:
+        self._invalidate_quality()
         bb = polygon_bbox(poly)
         if mode == "subject":
             self.subject_poly = poly
@@ -1313,6 +1505,7 @@ class AlignMainWindow(QMainWindow):
         self._refresh_overlays()
 
     def _on_box_drawn(self, mode: str, box: Box) -> None:
+        self._invalidate_quality()
         if mode == "roi":
             self.roi_crop_box = box
             msg = f"设置自定义导出 ROI: {box}"
@@ -1323,6 +1516,7 @@ class AlignMainWindow(QMainWindow):
             self._on_polygon_drawn(mode, box_to_polygon(box))
 
     def _reset_default_boxes(self, silent: bool = False) -> None:
+        self._invalidate_quality()
         self.canvas.cancel_polygon()
         if self.orig_size[0] == 0:
             return
@@ -1344,6 +1538,7 @@ class AlignMainWindow(QMainWindow):
             self.status_label.setText("没有可撤销的屏蔽区。")
             return
         last = self._mask_history.pop()
+        self._invalidate_quality()
         if last == "sensor" and self.sensor_mask_polys:
             self.sensor_mask_polys.pop()
             self.append_log("已撤销上一个固定水印屏蔽区。")
@@ -1353,6 +1548,7 @@ class AlignMainWindow(QMainWindow):
         self._refresh_overlays()
 
     def _clear_masks(self) -> None:
+        self._invalidate_quality()
         self.canvas.cancel_polygon()
         self.sensor_mask_polys.clear()
         self.scene_mask_polys.clear()
@@ -1361,6 +1557,7 @@ class AlignMainWindow(QMainWindow):
         self.append_log("已清空水印与场景干扰屏蔽区。")
 
     def _clear_roi_box(self) -> None:
+        self._invalidate_quality()
         self.roi_crop_box = None
         self._refresh_overlays()
         self.append_log("已重置为自动零黑边 ROI 裁剪。")
@@ -1507,6 +1704,7 @@ class AlignMainWindow(QMainWindow):
             out_dir = str(Path(self.image_paths[0]).parent / "aligned_ui_output")
             self.out_edit.setText(out_dir)
 
+        self._invalidate_quality()
         self.canvas.cancel_polygon()
         cfg = AlignConfig(
             image_paths=list(self.image_paths),
@@ -1558,6 +1756,8 @@ class AlignMainWindow(QMainWindow):
 
     def apply_result(self, res: AlignmentResult, switch_to_anaglyph: bool = True) -> None:
         self.result = res
+        self._quality_current = True
+        self.quality_btn.setEnabled(True)
         self._aligned_cache.clear()
         self._anaglyph_cache.clear()
         self.btn_view_aligned.setEnabled(True)

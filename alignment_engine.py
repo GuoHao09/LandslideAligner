@@ -1628,11 +1628,16 @@ def run_alignment(
             Hs_2d.append(H)
             ba_cam_stats[k] = {
                 "n_static_obs": int(inl_b.sum()),
+                "n_static_matches": len(g0k),
+                "static_inlier_ratio": float(inl_b.mean()),
                 "h_median_px": float(np.median(err)),
                 "h_rmse_px": float(np.sqrt(np.mean(err ** 2))),
             }
             emit_log(f"  {Path(paths[order_orig[k]]).name}: 内点={int(inl_b.sum())}/{len(g0k)}, 中位误差={np.median(err):.3f} px")
-        ba_cam_stats[0] = {"n_static_obs": len(kpts_und[0]), "h_median_px": 0.0, "h_rmse_px": 0.0}
+        ba_cam_stats[0] = {
+            "n_static_obs": len(kpts_und[0]), "n_static_matches": len(kpts_und[0]),
+            "static_inlier_ratio": 1.0, "h_median_px": 0.0, "h_rmse_px": 0.0,
+        }
         surface_metrics = {"model": "2d_homography"}
 
     # Single-pass remap for ALL frames

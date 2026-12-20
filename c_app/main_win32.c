@@ -25,6 +25,8 @@
 #define ID_BTN_MOVE_UP       106
 #define ID_BTN_MOVE_DN       107
 #define ID_BTN_REMOVE        108
+#define ID_BTN_OPEN_PROJECT  109
+#define ID_BTN_SAVE_PROJECT  110
 
 #define ID_DRAW_PAN          201
 #define ID_DRAW_SUBJECT      202
@@ -51,6 +53,7 @@
 
 #define ID_BTN_RUN           401
 #define ID_BTN_OPEN_OUT      402
+#define ID_BTN_QUALITY       403
 
 #define ID_VIEW_RAW          501
 #define ID_VIEW_ALIGNED      502
@@ -63,6 +66,7 @@
 #define ID_STATUS_TXT        601
 #define ID_PROGRESS          602
 #define ID_EDIT_LOG          603
+#define ID_QUALITY_TEXT      701
 
 #define TIMER_BLINK          901
 
@@ -102,6 +106,7 @@ typedef struct {
     HWND h_list, h_lbl_frame, h_slider, h_prog, h_status, h_log;
     HWND h_combo_mode, h_edit_f, h_edit_k1, h_edit_k2, h_edit_out, h_combo_fmt;
     HWND h_chk_roi, h_chk_full, h_chk_ana, h_btn_run, h_btn_open;
+    HWND h_btn_quality, h_btn_open_project, h_btn_save_project;
     HWND h_btn_view_raw, h_btn_view_aligned, h_btn_view_ana, h_btn_blink;
     HWND h_shape_btns[2];
     HWND h_draw_btns[5];
@@ -128,6 +133,7 @@ typedef struct {
 
     /* Result state */
     int has_result;
+    int quality_current;
     AlignResultC result;
     AlignPreviewImg ana_cache[MAX_IMAGES];
 
@@ -160,6 +166,325 @@ typedef struct {
 } AppState;
 
 static AppState g_app;
+static void refresh_file_list(void);
+static void canvas_fit_to_window(void);
+static void append_log(const wchar_t *line);
+static void clear_result_state(void);
+static void clear_all_images(void);
+
+static void invalidate_quality(void) {
+    g_app.quality_current = 0;
+    if (g_app.h_btn_quality) EnableWindow(g_app.h_btn_quality, FALSE);
+}
+
+static void project_write_int(const wchar_t *file, const wchar_t *section, const wchar_t *key, int value) {
+    wchar_t text[32];
+    swprintf(text, 32, L"%d", value);
+    WritePrivateProfileStringW(section, key, text, file);
+}
+
+static void project_write_double(const wchar_t *file, const wchar_t *section, const wchar_t *key, double value) {
+    wchar_t text[64];
+    swprintf(text, 64, L"%.17g", value);
+    WritePrivateProfileStringW(section, key, text, file);
+}
+
+static void project_write_polygon(const wchar_t *file, const wchar_t *section, const AlignPolygon *poly) {
+    project_write_int(file, section, L"Count", poly ? poly->n_pts : 0);
+    if (!poly) return;
+    for (int i = 0; i < poly->n_pts; ++i) {
+        wchar_t key[32], value[64];
+        swprintf(key, 32, L"Point%d", i);
+        swprintf(value, 64, L"%d,%d", poly->pts[i].x, poly->pts[i].y);
+        WritePrivateProfileStringW(section, key, value, file);
+    }
+}
+
+static int project_read_polygon(const wchar_t *file, const wchar_t *section, int w, int h, AlignPolygon *poly) {
+    wchar_t text[64], key[32];
+    AlignPolygon candidate = {0};
+    GetPrivateProfileStringW(section, L"Count", L"0", text, 64, file);
+    int count = _wtoi(text);
+    if (count < 0 || count > ALIGN_MAX_POLY_PTS) return 0;
+    for (int i = 0; i < count; ++i) {
+        int x, y;
+        swprintf(key, 32, L"Point%d", i);
+        GetPrivateProfileStringW(section, key, L"", text, 64, file);
+        if (swscanf(text, L"%d,%d", &x, &y) != 2 || x < 0 || y < 0 || x >= w || y >= h) return 0;
+        candidate.pts[i].x = x;
+        candidate.pts[i].y = y;
+    }
+    candidate.n_pts = count;
+    if (count > 0 && !align_normalize_polygon(&candidate, w, h, poly)) return 0;
+    if (count == 0) memset(poly, 0, sizeof(*poly));
+    return 1;
+}
+
+static void save_project(HWND hwnd) {
+    if (g_app.n_images < 2) {
+        MessageBoxW(hwnd, L"请先导入至少两张图像。", L"保存项目", MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t path[32768] = L"alignment_project.laproj";
+    OPENFILENAMEW ofn = {0};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"LandslideAligner project (*.laproj)\0*.laproj\0All files (*.*)\0*.*\0";
+    ofn.lpstrDefExt = L"laproj";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = 32768;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    wchar_t target[32768];
+    wcsncpy(target, path, 32767);
+    target[32767] = L'\0';
+    if (wcslen(path) + 4 >= 32768) {
+        MessageBoxW(hwnd, L"项目路径过长。", L"保存项目失败", MB_ICONERROR);
+        return;
+    }
+    wcscat(path, L".tmp");
+    HANDLE project_handle = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    WORD unicode_bom = 0xFEFF;
+    DWORD bytes_written = 0;
+    if (project_handle == INVALID_HANDLE_VALUE || !WriteFile(project_handle, &unicode_bom, sizeof(unicode_bom), &bytes_written, NULL) || bytes_written != sizeof(unicode_bom)) {
+        if (project_handle != INVALID_HANDLE_VALUE) CloseHandle(project_handle);
+        DeleteFileW(path);
+        MessageBoxW(hwnd, L"无法创建项目文件。", L"保存项目失败", MB_ICONERROR);
+        return;
+    }
+    CloseHandle(project_handle);
+    WritePrivateProfileStringW(L"Project", L"Format", L"LandslideAlignerWin32", path);
+    project_write_int(path, L"Project", L"Version", 1);
+    project_write_int(path, L"Project", L"ImageCount", g_app.n_images);
+    project_write_int(path, L"Project", L"Reference", g_app.ref_index);
+    for (int i = 0; i < g_app.n_images; ++i) {
+        wchar_t key[32];
+        swprintf(key, 32, L"Image%d", i);
+        WritePrivateProfileStringW(L"Images", key, g_app.img_paths[i], path);
+    }
+    project_write_int(path, L"Settings", L"Mode", (int)SendMessageW(g_app.h_combo_mode, CB_GETCURSEL, 0, 0));
+    wchar_t text[1024];
+    GetWindowTextW(g_app.h_edit_out, text, 1024);
+    WritePrivateProfileStringW(L"Settings", L"OutputDir", text, path);
+    GetWindowTextW(g_app.h_edit_f, text, 64); project_write_double(path, L"Settings", L"F", _wtof(text));
+    GetWindowTextW(g_app.h_edit_k1, text, 64); project_write_double(path, L"Settings", L"K1", _wtof(text));
+    GetWindowTextW(g_app.h_edit_k2, text, 64); project_write_double(path, L"Settings", L"K2", _wtof(text));
+    project_write_int(path, L"Settings", L"Format", (int)SendMessageW(g_app.h_combo_fmt, CB_GETCURSEL, 0, 0));
+    project_write_int(path, L"Settings", L"ExportRoi", (int)SendMessageW(g_app.h_chk_roi, BM_GETCHECK, 0, 0));
+    project_write_int(path, L"Settings", L"ExportFull", (int)SendMessageW(g_app.h_chk_full, BM_GETCHECK, 0, 0));
+    project_write_int(path, L"Settings", L"ExportAnaglyph", (int)SendMessageW(g_app.h_chk_ana, BM_GETCHECK, 0, 0));
+    project_write_int(path, L"Regions", L"HasSubject", g_app.has_subject);
+    project_write_polygon(path, L"Subject", g_app.has_subject ? &g_app.subject_poly : NULL);
+    project_write_int(path, L"Regions", L"SensorCount", g_app.n_sensor);
+    project_write_int(path, L"Regions", L"SceneCount", g_app.n_scene);
+    for (int i = 0; i < g_app.n_sensor; ++i) {
+        wchar_t section[32]; swprintf(section, 32, L"Sensor%d", i);
+        project_write_polygon(path, section, &g_app.sensor_polys[i]);
+    }
+    for (int i = 0; i < g_app.n_scene; ++i) {
+        wchar_t section[32]; swprintf(section, 32, L"Scene%d", i);
+        project_write_polygon(path, section, &g_app.scene_polys[i]);
+    }
+    project_write_int(path, L"ROI", L"Enabled", g_app.has_roi);
+    project_write_int(path, L"ROI", L"X1", g_app.roi_box.x1);
+    project_write_int(path, L"ROI", L"Y1", g_app.roi_box.y1);
+    project_write_int(path, L"ROI", L"X2", g_app.roi_box.x2);
+    project_write_int(path, L"ROI", L"Y2", g_app.roi_box.y2);
+    if (!WritePrivateProfileStringW(NULL, NULL, NULL, path) ||
+        !MoveFileExW(path, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(path);
+        MessageBoxW(hwnd, L"项目文件无法写入。", L"保存项目失败", MB_ICONERROR);
+        return;
+    }
+    append_log(L"项目已保存。");
+}
+
+static void open_project(HWND hwnd) {
+    wchar_t path[32768] = L"";
+    OPENFILENAMEW ofn = {0};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"LandslideAligner project (*.laproj)\0*.laproj\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = 32768;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    wchar_t text[1024], key[32];
+    GetPrivateProfileStringW(L"Project", L"Format", L"", text, 1024, path);
+    int count = GetPrivateProfileIntW(L"Project", L"ImageCount", 0, path);
+    int ref = GetPrivateProfileIntW(L"Project", L"Reference", -1, path);
+    int version = GetPrivateProfileIntW(L"Project", L"Version", 0, path);
+    if (wcscmp(text, L"LandslideAlignerWin32") || version != 1 || count < 2 || count > MAX_IMAGES || ref < 0 || ref >= count) {
+        MessageBoxW(hwnd, L"项目格式或版本无效。", L"打开项目失败", MB_ICONERROR);
+        return;
+    }
+    wchar_t *paths[MAX_IMAGES] = {0};
+    int width = 0, height = 0, valid = 1;
+    for (int i = 0; i < count; ++i) {
+        swprintf(key, 32, L"Image%d", i);
+        GetPrivateProfileStringW(L"Images", key, L"", text, 1024, path);
+        paths[i] = _wcsdup(text);
+        if (!paths[i]) { valid = 0; break; }
+        DWORD attr = GetFileAttributesW(text);
+        int iw = 0, ih = 0;
+        AlignPreviewImg probe = {0};
+        if (!text[0] || attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) ||
+            align_load_preview_rgb_w(text, 1400, &iw, &ih, &probe) != 0 ||
+            (i > 0 && (iw != width || ih != height))) {
+            align_free_preview(&probe);
+            valid = 0;
+            break;
+        }
+        align_free_preview(&probe);
+        if (i == 0) { width = iw; height = ih; }
+    }
+    AlignPolygon subject = {0}, sensors[ALIGN_MAX_MASKS] = {0}, scenes[ALIGN_MAX_MASKS] = {0};
+    int has_subject = GetPrivateProfileIntW(L"Regions", L"HasSubject", 0, path);
+    int ns = GetPrivateProfileIntW(L"Regions", L"SensorCount", 0, path);
+    int nc = GetPrivateProfileIntW(L"Regions", L"SceneCount", 0, path);
+    if (ns < 0 || ns > ALIGN_MAX_MASKS || nc < 0 || nc > ALIGN_MAX_MASKS) valid = 0;
+    if (valid && has_subject) valid = project_read_polygon(path, L"Subject", width, height, &subject) && subject.n_pts >= 3;
+    for (int i = 0; valid && i < ns; ++i) {
+        wchar_t section[32]; swprintf(section, 32, L"Sensor%d", i);
+        valid = project_read_polygon(path, section, width, height, &sensors[i]) && sensors[i].n_pts >= 3;
+    }
+    for (int i = 0; valid && i < nc; ++i) {
+        wchar_t section[32]; swprintf(section, 32, L"Scene%d", i);
+        valid = project_read_polygon(path, section, width, height, &scenes[i]) && scenes[i].n_pts >= 3;
+    }
+    AlignBox roi = {
+        GetPrivateProfileIntW(L"ROI", L"X1", 0, path), GetPrivateProfileIntW(L"ROI", L"Y1", 0, path),
+        GetPrivateProfileIntW(L"ROI", L"X2", width, path), GetPrivateProfileIntW(L"ROI", L"Y2", height, path)
+    };
+    int has_roi = GetPrivateProfileIntW(L"ROI", L"Enabled", 0, path);
+    if (has_roi && (roi.x1 < 0 || roi.y1 < 0 || roi.x2 > width || roi.y2 > height || roi.x2 <= roi.x1 || roi.y2 <= roi.y1)) valid = 0;
+    if (!valid) {
+        for (int i = 0; i < count; ++i) free(paths[i]);
+        MessageBoxW(hwnd, L"项目包含缺失、无法读取或无效的图像/区域数据，当前会话已保留。", L"打开项目失败", MB_ICONERROR);
+        return;
+    }
+
+    clear_all_images();
+    for (int i = 0; i < count; ++i) {
+        g_app.img_paths[i] = paths[i];
+    }
+    g_app.n_images = count; g_app.ref_index = ref; g_app.cur_index = ref;
+    g_app.orig_w = width; g_app.orig_h = height;
+    g_app.has_subject = has_subject; g_app.subject_poly = subject;
+    g_app.n_sensor = ns; g_app.n_scene = nc;
+    memcpy(g_app.sensor_polys, sensors, sizeof(sensors));
+    memcpy(g_app.scene_polys, scenes, sizeof(scenes));
+    g_app.n_mask_hist = 0;
+    for (int i = 0; i < ns; ++i) g_app.mask_hist[g_app.n_mask_hist++] = 0;
+    for (int i = 0; i < nc; ++i) g_app.mask_hist[g_app.n_mask_hist++] = 1;
+    g_app.has_roi = has_roi; g_app.roi_box = roi;
+    int mode = GetPrivateProfileIntW(L"Settings", L"Mode", 0, path);
+    int format = GetPrivateProfileIntW(L"Settings", L"Format", 0, path);
+    SendMessageW(g_app.h_combo_mode, CB_SETCURSEL, mode == 1 ? 1 : 0, 0);
+    SendMessageW(g_app.h_combo_fmt, CB_SETCURSEL, format < 0 ? 0 : (format > 2 ? 2 : format), 0);
+    SendMessageW(g_app.h_chk_roi, BM_SETCHECK, GetPrivateProfileIntW(L"Settings", L"ExportRoi", BST_CHECKED, path), 0);
+    SendMessageW(g_app.h_chk_full, BM_SETCHECK, GetPrivateProfileIntW(L"Settings", L"ExportFull", BST_CHECKED, path), 0);
+    SendMessageW(g_app.h_chk_ana, BM_SETCHECK, GetPrivateProfileIntW(L"Settings", L"ExportAnaglyph", BST_CHECKED, path), 0);
+    GetPrivateProfileStringW(L"Settings", L"OutputDir", L"", text, 1024, path); SetWindowTextW(g_app.h_edit_out, text);
+    GetPrivateProfileStringW(L"Settings", L"F", L"0", text, 64, path); SetWindowTextW(g_app.h_edit_f, text);
+    GetPrivateProfileStringW(L"Settings", L"K1", L"-0.09", text, 64, path); SetWindowTextW(g_app.h_edit_k1, text);
+    GetPrivateProfileStringW(L"Settings", L"K2", L"0.005", text, 64, path); SetWindowTextW(g_app.h_edit_k2, text);
+    clear_result_state();
+    refresh_file_list();
+    g_app.view_mode = VIEW_RAW; CheckRadioButton(hwnd, ID_VIEW_RAW, ID_VIEW_ANA, ID_VIEW_RAW);
+    InvalidateRect(g_app.canvas, NULL, FALSE); canvas_fit_to_window();
+    append_log(L"项目已恢复。");
+}
+
+static LRESULT CALLBACK QualityDialogProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SIZE) {
+        HWND edit = GetDlgItem(hwnd, ID_QUALITY_TEXT);
+        if (edit) MoveWindow(edit, 10, 10, LOWORD(lp) - 20, HIWORD(lp) - 20, TRUE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void show_quality_diagnostics(HWND owner) {
+    if (!g_app.has_result || !g_app.quality_current) return;
+    int is_2d = g_app.result.mode_used == ALIGN_MODE_2D_HOMOGRAPHY;
+    int counts[MAX_IMAGES], n_counts = 0;
+    for (int i = 0; i < g_app.n_images; ++i)
+        if (i != g_app.ref_index) counts[n_counts++] = g_app.result.quality_obs[i];
+    for (int i = 0; i < n_counts; ++i)
+        for (int j = i + 1; j < n_counts; ++j)
+            if (counts[j] < counts[i]) { int t = counts[i]; counts[i] = counts[j]; counts[j] = t; }
+    double median_count = n_counts ? (n_counts % 2 ? counts[n_counts / 2] : (counts[n_counts / 2 - 1] + counts[n_counts / 2]) * 0.5) : 0.0;
+    size_t cap = (size_t)g_app.n_images * 384 + 256;
+    wchar_t *report = (wchar_t *)calloc(cap, sizeof(wchar_t));
+    if (!report) return;
+    wcscpy(report, is_2d ? L"图像 | 内点/匹配数 | 内点比例 | 中位误差(px) | RMSE(px) | 诊断\r\n" : L"图像 | 观测数 | 中位误差(px) | RMSE(px) | 诊断\r\n");
+    for (int i = 0; i < g_app.n_images; ++i) {
+        int obs = g_app.result.quality_obs[i];
+        double med = g_app.result.quality_med_px[i], rmse = g_app.result.quality_rmse_px[i];
+        wchar_t row[384], reason[192] = L"";
+        int attention = i == g_app.ref_index ? -1 : 0;
+        if (attention < 0) wcscpy(reason, L"参考帧");
+        if (is_2d) {
+            double ratio = g_app.result.quality_inlier_ratio[i];
+            if (attention == 0) {
+                if (obs < 30) { wcscat(reason, L"内点少于30; "); attention = 1; }
+                if (ratio < 0.35) { wcscat(reason, L"内点比例低于35%; "); attention = 1; }
+                if (med > 2.5) { wcscat(reason, L"中位误差高于2.5 px; "); attention = 1; }
+            }
+            swprintf(row, 384, L"%ls | %d / %d | %.1f%% | %.3f | %.3f | %ls%ls\r\n",
+                PathFindFileNameW(g_app.img_paths[i]), obs, g_app.result.quality_matches[i], ratio * 100.0,
+                med, rmse, attention < 0 ? L"参考帧" : (attention ? L"建议复核: " : L"正常"), reason);
+        } else {
+            if (attention == 0) {
+                if (med > 2.5) { wcscat(reason, L"中位误差高于2.5 px; "); attention = 1; }
+                if (median_count > 0 && obs < median_count * 0.5) { wcscat(reason, L"观测数低于中位数一半; "); attention = 1; }
+            }
+            swprintf(row, 384, L"%ls | %d | %.3f | %.3f | %ls%ls\r\n",
+                PathFindFileNameW(g_app.img_paths[i]), obs, med, rmse,
+                attention < 0 ? L"参考帧" : (attention ? L"建议复核: " : L"正常"), reason);
+        }
+        if (wcslen(report) + wcslen(row) + 1 < cap) wcscat(report, row);
+    }
+    static const wchar_t class_name[] = L"LandslideAlignerQualityDialog";
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = QualityDialogProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = class_name;
+    RegisterClassW(&wc);
+    RECT owner_rect;
+    GetWindowRect(owner, &owner_rect);
+    HWND dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, class_name, L"配准质量诊断",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        owner_rect.left + 40, owner_rect.top + 40, 980, 560, owner, NULL, GetModuleHandleW(NULL), NULL);
+    if (dialog) {
+        HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", report,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY,
+            10, 10, 960, 520, dialog, (HMENU)ID_QUALITY_TEXT, GetModuleHandleW(NULL), NULL);
+        SendMessageW(edit, WM_SETFONT, (WPARAM)g_app.font_log, TRUE);
+        EnableWindow(owner, FALSE);
+        SetForegroundWindow(dialog);
+        MSG message;
+        while (IsWindow(dialog)) {
+            int result = GetMessageW(&message, NULL, 0, 0);
+            if (result <= 0) {
+                if (result == 0) PostQuitMessage((int)message.wParam);
+                break;
+            }
+            if (!IsDialogMessageW(dialog, &message)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    free(report);
+}
 
 static int cmp_natural_w(const wchar_t *a, const wchar_t *b) {
     while (*a && *b) {
@@ -214,6 +539,7 @@ static void invalidate_dib_cache(void) {
 }
 
 static void clear_result_state(void) {
+    invalidate_quality();
     invalidate_dib_cache();
     for (int i = 0; i < MAX_IMAGES; ++i) align_free_preview(&g_app.ana_cache[i]);
     if (g_app.has_result) {
@@ -349,6 +675,7 @@ static void refresh_file_list(void) {
 
 static void apply_default_boxes(int silent) {
     if (g_app.orig_w <= 0 || g_app.orig_h <= 0) return;
+    invalidate_quality();
     cancel_active_polygon(1);
     AlignBox sub_b, sen_b[ALIGN_MAX_MASKS], scn_b[ALIGN_MAX_MASKS];
     int ns = 0, nc = 0;
@@ -703,6 +1030,7 @@ static void finish_active_polygon(void) {
         InvalidateRect(g_app.canvas, NULL, FALSE);
         return;
     }
+    invalidate_quality();
     AlignBox bb;
     align_polygon_bbox(&norm, &bb);
     wchar_t msg[256];
@@ -1138,6 +1466,7 @@ static void start_or_cancel(void) {
         return;
     }
 
+    invalidate_quality();
     WorkerJob *job = (WorkerJob *)calloc(1, sizeof(WorkerJob));
     for (int i = 0; i < g_app.n_images; ++i) job->paths[i] = _wcsdup(g_app.img_paths[i]);
     GetWindowTextW(g_app.h_edit_out, job->out_dir, 1024);
@@ -1235,6 +1564,9 @@ static void build_controls(HWND hwnd) {
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
         x + 10, y + 55, 320, 118, hwnd, (HMENU)ID_LIST_FILES, GetModuleHandleW(NULL), NULL);
     SendMessageW(g_app.h_list, WM_SETFONT, (WPARAM)g_app.font_ui, TRUE);
+    g_app.h_btn_open_project = make_ctrl(L"BUTTON", L"打开项目...", 0, x + 10, y + 51, 155, 26, hwnd, ID_BTN_OPEN_PROJECT, g_app.font_ui);
+    g_app.h_btn_save_project = make_ctrl(L"BUTTON", L"保存项目...", 0, x + 175, y + 51, 155, 26, hwnd, ID_BTN_SAVE_PROJECT, g_app.font_ui);
+    SetWindowPos(g_app.h_list, NULL, x + 10, y + 80, 320, 93, SWP_NOZORDER);
     make_ctrl(L"BUTTON", L"设为参考帧", 0, x + 10, y + 180, 100, 26, hwnd, ID_BTN_SET_REF, g_app.font_ui);
     make_ctrl(L"BUTTON", L"上移", 0, x + 115, y + 180, 66, 26, hwnd, ID_BTN_MOVE_UP, g_app.font_ui);
     make_ctrl(L"BUTTON", L"下移", 0, x + 186, y + 180, 66, 26, hwnd, ID_BTN_MOVE_DN, g_app.font_ui);
@@ -1305,6 +1637,9 @@ static void build_controls(HWND hwnd) {
     g_app.h_btn_run = make_ctrl(L"BUTTON", L"开始对齐并导出", 0, x + 12, y + 23, 316, 33, hwnd, ID_BTN_RUN, g_app.font_bold);
     g_app.h_btn_open = make_ctrl(L"BUTTON", L"打开导出目录", 0, x + 12, y + 62, 316, 27, hwnd, ID_BTN_OPEN_OUT, g_app.font_ui);
     EnableWindow(g_app.h_btn_open, FALSE);
+    SetWindowPos(g_app.h_btn_open, NULL, x + 12, y + 62, 150, 27, SWP_NOZORDER);
+    g_app.h_btn_quality = make_ctrl(L"BUTTON", L"配准质量诊断", 0, x + 170, y + 62, 158, 27, hwnd, ID_BTN_QUALITY, g_app.font_ui);
+    EnableWindow(g_app.h_btn_quality, FALSE);
 
     /* Right preview toolbar */
     g_app.h_btn_view_raw = make_ctrl(L"BUTTON", L"原图与框选", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP, 0, 0, 80, 28, hwnd, ID_VIEW_RAW, g_app.font_ui);
@@ -1409,6 +1744,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             clear_result_state();
             g_app.result = job->res;
             g_app.has_result = 1;
+            g_app.quality_current = 1;
+            EnableWindow(g_app.h_btn_quality, TRUE);
             EnableWindow(g_app.h_btn_view_aligned, TRUE);
             EnableWindow(g_app.h_btn_view_ana, TRUE);
             EnableWindow(g_app.h_btn_open, TRUE);
@@ -1438,7 +1775,19 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
-        if (id == ID_LIST_FILES && code == LBN_SELCHANGE) {
+        if ((id == ID_COMBO_MODE || id == ID_COMBO_FMT) && code == CBN_SELCHANGE) {
+            invalidate_quality();
+        } else if ((id == ID_EDIT_F || id == ID_EDIT_K1 || id == ID_EDIT_K2 || id == ID_EDIT_OUT) && code == EN_CHANGE) {
+            invalidate_quality();
+        } else if ((id == ID_CHK_ROI || id == ID_CHK_FULL || id == ID_CHK_ANA) && code == BN_CLICKED) {
+            invalidate_quality();
+        } else if (id == ID_BTN_OPEN_PROJECT) {
+            open_project(hwnd);
+        } else if (id == ID_BTN_SAVE_PROJECT) {
+            save_project(hwnd);
+        } else if (id == ID_BTN_QUALITY) {
+            show_quality_diagnostics(hwnd);
+        } else if (id == ID_LIST_FILES && code == LBN_SELCHANGE) {
             int sel = (int)SendMessageW(g_app.h_list, LB_GETCURSEL, 0, 0);
             if (sel >= 0 && sel < g_app.n_images) {
                 cancel_active_polygon(1);
@@ -1553,6 +1902,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (id == ID_BTN_DEF_BOXES) {
             apply_default_boxes(0);
         } else if (id == ID_BTN_UNDO_MASK) {
+            invalidate_quality();
             if (g_app.poly_active) {
                 undo_active_polygon_vertex();
             } else if (g_app.n_mask_hist > 0) {
@@ -1569,11 +1919,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetWindowTextW(g_app.h_status, L"没有可撤销的屏蔽区。");
             }
         } else if (id == ID_BTN_CLR_MASKS) {
+            invalidate_quality();
             cancel_active_polygon(1);
             g_app.n_sensor = 0; g_app.n_scene = 0; g_app.n_mask_hist = 0;
             append_log(L"已清空水印与场景干扰屏蔽区。");
             InvalidateRect(g_app.canvas, NULL, FALSE);
         } else if (id == ID_BTN_AUTO_ROI) {
+            invalidate_quality();
             g_app.has_roi = 0;
             append_log(L"已重置为自动零黑边 ROI。");
             InvalidateRect(g_app.canvas, NULL, FALSE);

@@ -16,6 +16,7 @@ extern "C" {
 
 #define ALIGN_MAX_MASKS 16
 #define ALIGN_MAX_POLY_PTS 128
+#define ALIGN_MAX_FRAMES 256
 
 typedef struct {
     int x1;
@@ -79,6 +80,11 @@ typedef struct {
     double quad_med_px;
     double plane_med_px;
     double ortho_creep_med_px;
+    int quality_obs[ALIGN_MAX_FRAMES];
+    int quality_matches[ALIGN_MAX_FRAMES];
+    double quality_inlier_ratio[ALIGN_MAX_FRAMES];
+    double quality_med_px[ALIGN_MAX_FRAMES];
+    double quality_rmse_px[ALIGN_MAX_FRAMES];
     wchar_t out_dir[1024];
     wchar_t summary[512];
     AlignPreviewImg *preview_roi; /* [n_frames] */

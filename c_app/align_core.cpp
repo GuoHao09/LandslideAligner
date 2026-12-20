@@ -1396,7 +1396,10 @@ int align_run_c(
         double ba_med_all = 0.0, quad_med = 0.0, plane_med = 0.0, ortho_creep = 0.0;
         double z_p5 = 3.0, z_p95 = 20.0;
         std::vector<double> per_cam_err(n_cams, 0.0);
+        std::vector<double> per_cam_rmse(n_cams, 0.0);
         std::vector<int> per_cam_obs(n_cams, 0);
+        std::vector<int> per_cam_matches(n_cams, 0);
+        std::vector<double> per_cam_ratio(n_cams, 1.0);
 
         if (mode_used == ALIGN_MODE_3D_SURFACE) {
             double max_sh = 0.0;
@@ -1725,7 +1728,11 @@ int align_run_c(
                             std::vector<double> ec;
                             for (size_t i = 0; i < oc2.size(); ++i) if (oc2[i] == c) ec.push_back(errs2[i]);
                             per_cam_obs[c] = (int)ec.size();
+                            per_cam_matches[c] = per_cam_obs[c];
                             per_cam_err[c] = vec_median(ec);
+                            double sum_sq = 0.0;
+                            for (double e : ec) sum_sq += e * e;
+                            per_cam_rmse[c] = ec.empty() ? 0.0 : std::sqrt(sum_sq / ec.size());
                             swprintf(buf, 256, L"  %ls: n=%4d, med=%.3f px, R=(%+.2f,%+.2f,%+.2f) deg",
                                      orig_names[order_orig[c]].c_str(), per_cam_obs[c], per_cam_err[c],
                                      rvecs_flat[3 * c] * 57.29578, rvecs_flat[3 * c + 1] * 57.29578, rvecs_flat[3 * c + 2] * 57.29578);
@@ -2035,8 +2042,23 @@ int align_run_c(
                 }
                 Hs_2d[k] = H;
                 per_cam_obs[k] = cv::countNonZero(inl);
+                per_cam_matches[k] = (int)u0.size();
+                per_cam_ratio[k] = u0.empty() ? 0.0 : (double)per_cam_obs[k] / (double)u0.size();
+                std::vector<double> errors;
+                errors.reserve((size_t)per_cam_obs[k]);
+                for (size_t i = 0; i < u0.size(); ++i) {
+                    if (!inl.at<unsigned char>((int)i, 0)) continue;
+                    std::vector<cv::Point2d> src(1, u0[i]), projected;
+                    cv::perspectiveTransform(src, projected, H);
+                    errors.push_back(cv::norm(projected[0] - uk[i]));
+                }
+                per_cam_err[k] = vec_median(errors);
+                double sum_sq = 0.0;
+                for (double e : errors) sum_sq += e * e;
+                per_cam_rmse[k] = errors.empty() ? 0.0 : std::sqrt(sum_sq / errors.size());
             }
             per_cam_obs[0] = (int)kpts_und[0].size();
+            per_cam_matches[0] = per_cam_obs[0];
         }
 
         /* Single-pass INTER_LANCZOS4 remap for all frames */
@@ -2127,6 +2149,14 @@ int align_run_c(
         out_res->quad_med_px = quad_med;
         out_res->plane_med_px = plane_med;
         out_res->ortho_creep_med_px = ortho_creep;
+        for (int orig_i = 0; orig_i < n_cams; ++orig_i) {
+            int int_i = inv_map[orig_i];
+            out_res->quality_obs[orig_i] = per_cam_obs[int_i];
+            out_res->quality_matches[orig_i] = per_cam_matches[int_i];
+            out_res->quality_inlier_ratio[orig_i] = per_cam_ratio[int_i];
+            out_res->quality_med_px[orig_i] = per_cam_err[int_i];
+            out_res->quality_rmse_px[orig_i] = per_cam_rmse[int_i];
+        }
         wcsncpy(out_res->out_dir, out_dir.c_str(), 1023);
 
         prog(90, L"正在导出对齐图像...");

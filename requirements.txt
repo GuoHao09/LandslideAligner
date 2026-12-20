@@ -1,0 +1,6 @@
+numpy>=2.0
+scipy>=1.14
+opencv-python>=4.10
+matplotlib>=3.9
+pillow>=10.0
+PySide6-Essentials>=6.7

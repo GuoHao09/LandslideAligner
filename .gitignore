@@ -1,0 +1,33 @@
+# Python / IDE / OS
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# C/C++ build outputs & third-party binaries
+c_app/third_party/
+build/
+*.exe
+*.dll
+*.o
+*.obj
+*.a
+*.lib
+
+# Experiment photos, archives & generated outputs
+3_*.jpg
+test2/
+test2.zip
+aligned/
+aligned_roi/
+verification/
+calibration_sfm.npz
+calibration_summary.json
+*.zip
+*.npz
+*.gif

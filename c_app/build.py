@@ -34,25 +34,30 @@ def run_cmd(args, env, capture=False):
 def main():
     parser = argparse.ArgumentParser(description="Build standalone LandslideAligner.exe")
     parser.add_argument("--keep-build", action="store_true", help="Keep temporary build directory")
+    parser.add_argument("--opencv-dir", type=Path, default=OCV_ROOT,
+                        help="Directory containing the static OpenCVConfig.cmake")
     args = parser.parse_args()
+    ocv_root = args.opencv_dir.resolve()
 
     if not (UCRT_BIN / "gcc.exe").exists():
         raise RuntimeError(f"MinGW-w64 UCRT64 toolchain not found at {UCRT_BIN}")
 
-    if not (OCV_ROOT / "OpenCVConfig.cmake").exists():
-        raise RuntimeError(f"OpenCVConfig.cmake not found in {OCV_ROOT}")
+    if not (ocv_root / "OpenCVConfig.cmake").exists():
+        raise RuntimeError(f"OpenCVConfig.cmake not found in {ocv_root}")
 
     env = os.environ.copy()
     env["PATH"] = str(UCRT_BIN) + os.pathsep + env.get("PATH", "")
 
-    build_dir = Path(tempfile.gettempdir()) / "LandslideAligner_build"
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    build_dir = (temp_root / "LandslideAligner_build").resolve()
+    if build_dir.parent != temp_root or build_dir.name != "LandslideAligner_build":
+        raise RuntimeError(f"Unsafe build directory: {build_dir}")
     if build_dir.exists():
         shutil.rmtree(build_dir, ignore_errors=True)
     build_dir.mkdir(parents=True, exist_ok=True)
-    # Stage OpenCV static libs under an ASCII temp path because MinGW ld.exe
-    # mangles non-ASCII (Chinese) characters in absolute .a archive paths.
+    # MinGW ld and windres require ASCII paths for libraries and source includes.
     ocv_stage = build_dir / "opencv_static"
-    shutil.copytree(OCV_ROOT, ocv_stage)
+    source_stage = build_dir / "source"
 
     cmake = UCRT_BIN / "cmake.exe"
     ninja = UCRT_BIN / "ninja.exe"
@@ -62,9 +67,12 @@ def main():
     objdump = UCRT_BIN / "objdump.exe"
 
     try:
+        shutil.copytree(ocv_root, ocv_stage)
+        shutil.copytree(C_APP_DIR, source_stage,
+                        ignore=shutil.ignore_patterns("third_party", "build", "__pycache__"))
         run_cmd([
             cmake,
-            "-S", C_APP_DIR.as_posix(),
+            "-S", source_stage.as_posix(),
             "-B", (build_dir / "out").as_posix(),
             "-G", "Ninja",
             f"-DCMAKE_MAKE_PROGRAM={ninja.as_posix()}",

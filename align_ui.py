@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -56,6 +57,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSplitter,
+    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -81,6 +83,7 @@ from alignment_engine import (
     polygon_bbox,
     run_alignment,
 )
+from displacement_report import DISPLACEMENT_UNITS, displacement_scale
 
 
 def rgb_to_qpixmap(rgb: np.ndarray) -> QPixmap:
@@ -119,6 +122,49 @@ class AlignWorker(QThread):
         except Exception as exc:  # pragma: no cover
             detail = f"{exc}\n{traceback.format_exc()}"
             self.failed.emit(detail)
+
+
+class CalibrationView(QGraphicsView):
+    length_selected = Signal(float)
+
+    def __init__(self, rgb: np.ndarray, full_size: Tuple[int, int], parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setScene(QGraphicsScene(self))
+        self._image = self.scene().addPixmap(rgb_to_qpixmap(rgb))
+        self._size = full_size
+        self._points: List[QPointF] = []
+        self._marks: List = []
+        self.setMinimumSize(600, 360)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.fitInView(self._image, Qt.AspectRatioMode.KeepAspectRatio)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        point = self.mapToScene(event.position().toPoint())
+        bounds = self._image.boundingRect()
+        if not bounds.contains(point):
+            return
+        if len(self._points) == 2:
+            self._points.clear()
+            for mark in self._marks:
+                self.scene().removeItem(mark)
+            self._marks.clear()
+            self.length_selected.emit(0.0)
+        self._points.append(point)
+        pen = QPen(QColor("#E53935"), 2)
+        pen.setCosmetic(True)
+        self._marks.append(self.scene().addEllipse(point.x() - 3, point.y() - 3, 6, 6, pen))
+        if len(self._points) == 2:
+            start, end = self._points
+            self._marks.append(self.scene().addLine(start.x(), start.y(), end.x(), end.y(), pen))
+            dx = (end.x() - start.x()) * self._size[0] / bounds.width()
+            dy = (end.y() - start.y()) * self._size[1] / bounds.height()
+            self.length_selected.emit(float(np.hypot(dx, dy)))
 
 
 class ImageCanvas(QGraphicsView):
@@ -918,6 +964,10 @@ class AlignMainWindow(QMainWindow):
                 "output_dir": self.out_edit.text(), "export_format": self.fmt_combo.currentData(),
                 "export_roi": self.chk_roi.isChecked(), "export_full": self.chk_full.isChecked(),
                 "export_anaglyph": self.chk_ana.isChecked(), "export_gif": self.chk_gif.isChecked(),
+                "export_displacement": self.chk_displacement.isChecked(),
+                "displacement_unit": self.displacement_unit.currentText(),
+                "calibration_pixel_length": self.calibration_pixels.value(),
+                "calibration_physical_length": self.calibration_length.value(),
             },
         }
         try:
@@ -990,6 +1040,11 @@ class AlignMainWindow(QMainWindow):
         self.chk_full.setChecked(bool(settings.get("export_full", True)))
         self.chk_ana.setChecked(bool(settings.get("export_anaglyph", True)))
         self.chk_gif.setChecked(bool(settings.get("export_gif", False)))
+        self.chk_displacement.setChecked(bool(settings.get("export_displacement", True)))
+        unit = str(settings.get("displacement_unit", "px"))
+        self.displacement_unit.setCurrentText(unit if unit in DISPLACEMENT_UNITS else "px")
+        self.calibration_pixels.setValue(float(settings.get("calibration_pixel_length", 0.0)))
+        self.calibration_length.setValue(float(settings.get("calibration_physical_length", 0.0)))
         self._refresh_list()
         self._refresh_overlays()
         self._update_canvas(fit=True)
@@ -1201,9 +1256,38 @@ class AlignMainWindow(QMainWindow):
         self.chk_ana.setChecked(True)
         self.chk_gif = QCheckBox("导出轮播验证动图 (GIF)")
         self.chk_gif.setChecked(False)
-        for chk in (self.chk_roi, self.chk_full, self.chk_ana, self.chk_gif):
+        self.chk_displacement = QCheckBox("导出位移测量报告 (HTML / CSV / JSON)")
+        self.chk_displacement.setChecked(True)
+        for chk in (self.chk_roi, self.chk_full, self.chk_ana, self.chk_gif, self.chk_displacement):
             v.addWidget(chk)
             chk.toggled.connect(self._invalidate_quality)
+        calibration = QFormLayout()
+        self.displacement_unit = QComboBox()
+        self.displacement_unit.addItems(DISPLACEMENT_UNITS)
+        self.calibration_pixels = QDoubleSpinBox()
+        self.calibration_length = QDoubleSpinBox()
+        for spin in (self.calibration_pixels, self.calibration_length):
+            spin.setRange(0, 1e12)
+            spin.setDecimals(6)
+            spin.valueChanged.connect(self._invalidate_quality)
+        self.calibration_pixels.setSuffix(" px")
+        self.calibration_pixels.setToolTip("标定物体在原始分辨率的对齐参考图像中的像素长度，不是缩放预览长度")
+        self.calibration_length.setToolTip("标定物体的已知实际长度；单一比例仅适用于同平面、相近深度区域")
+        calibration.addRow("位移单位：", self.displacement_unit)
+        pixel_row = QHBoxLayout()
+        pixel_row.addWidget(self.calibration_pixels, 1)
+        self.pick_calibration_btn = QPushButton()
+        self.pick_calibration_btn.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton))
+        self.pick_calibration_btn.setToolTip("在对齐参考图中选取标定物体的两个端点")
+        self.pick_calibration_btn.setEnabled(False)
+        self.pick_calibration_btn.clicked.connect(self._pick_calibration)
+        pixel_row.addWidget(self.pick_calibration_btn)
+        calibration.addRow("物体像素长度：", pixel_row)
+        calibration.addRow("物体实际长度：", self.calibration_length)
+        v.addLayout(calibration)
+        self.displacement_unit.currentTextChanged.connect(self._update_calibration_controls)
+        self.chk_displacement.toggled.connect(self._update_calibration_controls)
+        self._update_calibration_controls()
         self.mode_combo.currentIndexChanged.connect(self._invalidate_quality)
         self.fmt_combo.currentIndexChanged.connect(self._invalidate_quality)
         self.spin_f.valueChanged.connect(self._invalidate_quality)
@@ -1211,6 +1295,45 @@ class AlignMainWindow(QMainWindow):
         self.spin_k2.valueChanged.connect(self._invalidate_quality)
         self.out_edit.textChanged.connect(self._invalidate_quality)
         return grp
+
+    def _update_calibration_controls(self, *_args) -> None:
+        enabled = self.chk_displacement.isChecked()
+        self.displacement_unit.setEnabled(enabled)
+        physical = enabled and self.displacement_unit.currentText() != "px"
+        self.calibration_pixels.setEnabled(physical)
+        self.calibration_length.setEnabled(physical)
+        self.calibration_length.setSuffix(" " + self.displacement_unit.currentText())
+        self._invalidate_quality()
+
+    def _reset_calibration(self) -> None:
+        self.displacement_unit.setCurrentText("px")
+        self.calibration_pixels.setValue(0)
+        self.calibration_length.setValue(0)
+
+    def _pick_calibration(self) -> None:
+        if not self.result or not self.result.preview_full_rgb:
+            return
+        result = self.result
+        dialog = QDialog(self)
+        dialog.setWindowTitle("标定物体端点 · 对齐参考帧")
+        layout = QVBoxLayout(dialog)
+        view = CalibrationView(result.preview_full_rgb[result.ref_index], result.full_size, dialog)
+        layout.addWidget(view)
+        length = QLabel("物体长度：0 px")
+        layout.addWidget(length)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
+        selected = [0.0]
+        def update(value: float) -> None:
+            selected[0] = value
+            length.setText(f"物体长度：{value:.6f} px")
+            buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(value > 0)
+        view.length_selected.connect(update)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.calibration_pixels.setValue(selected[0])
 
     def _build_run_group(self) -> QGroupBox:
         grp = QGroupBox("4. 执行与结果")
@@ -1229,6 +1352,11 @@ class AlignMainWindow(QMainWindow):
         self.quality_btn.setEnabled(False)
         self.quality_btn.clicked.connect(self._show_quality_diagnostics)
         v.addWidget(self.quality_btn)
+        self.report_btn = QPushButton("打开位移测量报告")
+        self.report_btn.setEnabled(False)
+        self.pick_calibration_btn.setEnabled(False)
+        self.report_btn.clicked.connect(self._open_displacement_report)
+        v.addWidget(self.report_btn)
         return grp
 
     def _build_preview_toolbar(self) -> QHBoxLayout:
@@ -1339,6 +1467,7 @@ class AlignMainWindow(QMainWindow):
             self.image_paths.extend(new_paths)
         else:
             self.image_paths = list(paths)
+            self._reset_calibration()
             self.ref_index = 0
             self.current_index = 0
             self._raw_cache.clear()
@@ -1371,6 +1500,7 @@ class AlignMainWindow(QMainWindow):
         self.append_log(f"已导入 {len(self.image_paths)} 张图像，分辨率 {self.orig_size[0]}×{self.orig_size[1]}。")
 
     def _clear_images(self) -> None:
+        self._reset_calibration()
         self._blink_timer.stop()
         self.btn_blink.setChecked(False)
         self.canvas.cancel_polygon()
@@ -1392,6 +1522,8 @@ class AlignMainWindow(QMainWindow):
         self.btn_view_aligned.setEnabled(False)
         self.btn_view_ana.setEnabled(False)
         self.open_btn.setEnabled(False)
+        self.report_btn.setEnabled(False)
+        self.pick_calibration_btn.setEnabled(False)
 
     def _refresh_list(self) -> None:
         self.file_list.blockSignals(True)
@@ -1419,6 +1551,8 @@ class AlignMainWindow(QMainWindow):
     def _set_current_as_ref(self) -> None:
         if not self.image_paths:
             return
+        if self.ref_index != self.current_index:
+            self._reset_calibration()
         self.ref_index = self.current_index
         self._clear_result()
         self._refresh_list()
@@ -1445,6 +1579,8 @@ class AlignMainWindow(QMainWindow):
         if not self.image_paths:
             return
         idx = self.current_index
+        if idx == self.ref_index:
+            self._reset_calibration()
         removed = self.image_paths.pop(idx)
         self._raw_cache.pop(removed, None)
         if self.ref_index >= len(self.image_paths):
@@ -1695,9 +1831,20 @@ class AlignMainWindow(QMainWindow):
         if len(self.image_paths) < 2:
             QMessageBox.warning(self, "图像不足", "请至少导入 2 张需要对齐的图像。")
             return
-        if not self.chk_roi.isChecked() and not self.chk_full.isChecked():
-            QMessageBox.warning(self, "未选择导出项", "请至少勾选「导出零黑边滑坡 ROI」或「导出全幅面对齐图」。")
+        if not any(chk.isChecked() for chk in (
+            self.chk_roi, self.chk_full, self.chk_ana, self.chk_gif, self.chk_displacement,
+        )):
+            QMessageBox.warning(self, "未选择导出项", "请至少选择一项图像或位移报告导出。")
             return
+        if self.chk_displacement.isChecked():
+            try:
+                displacement_scale(
+                    self.displacement_unit.currentText(), self.calibration_pixels.value(),
+                    self.calibration_length.value(),
+                )
+            except ValueError:
+                QMessageBox.warning(self, "标定无效", "选择物理单位时，请填写大于零的物体像素长度与实际长度。")
+                return
 
         out_dir = self.out_edit.text().strip()
         if not out_dir:
@@ -1725,6 +1872,10 @@ class AlignMainWindow(QMainWindow):
             export_anaglyph=self.chk_ana.isChecked(),
             export_gif=self.chk_gif.isChecked(),
             export_metadata=True,
+            export_displacement=self.chk_displacement.isChecked(),
+            displacement_unit=self.displacement_unit.currentText(),
+            calibration_pixel_length=self.calibration_pixels.value(),
+            calibration_physical_length=self.calibration_length.value(),
         )
 
         self.progress_bar.setValue(0)
@@ -1763,6 +1914,8 @@ class AlignMainWindow(QMainWindow):
         self.btn_view_aligned.setEnabled(True)
         self.btn_view_ana.setEnabled(True)
         self.open_btn.setEnabled(True)
+        self.report_btn.setEnabled(bool(res.displacement_report_paths.get("html")))
+        self.pick_calibration_btn.setEnabled(bool(res.preview_full_rgb))
         self.status_label.setText(res.summary_text)
         self.progress_bar.setValue(100)
         if switch_to_anaglyph:
@@ -1796,6 +1949,14 @@ class AlignMainWindow(QMainWindow):
         target = self.result.output_dir if self.result else self.out_edit.text().strip()
         if target and Path(target).exists():
             os.startfile(target)
+
+    def _open_displacement_report(self) -> None:
+        if self.result:
+            target = self.result.displacement_report_paths.get("html")
+            if target and Path(target).is_file():
+                os.startfile(target)
+            else:
+                QMessageBox.warning(self, "报告不存在", "报告文件不存在，请重新执行导出。")
 
     def append_log(self, text: str) -> None:
         self.log_box.appendPlainText(text)

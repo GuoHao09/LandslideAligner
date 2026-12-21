@@ -63,6 +63,10 @@ typedef struct {
     int export_roi;
     int export_anaglyph;
     int export_metadata;
+    int export_displacement;
+    int displacement_unit; /* 0 = px, 1 = mm, 2 = cm, 3 = m */
+    double calibration_pixel_length;
+    double calibration_physical_length;
 } AlignConfigC;
 
 typedef struct {
@@ -85,6 +89,7 @@ typedef struct {
     double quality_inlier_ratio[ALIGN_MAX_FRAMES];
     double quality_med_px[ALIGN_MAX_FRAMES];
     double quality_rmse_px[ALIGN_MAX_FRAMES];
+    int has_displacement_report;
     wchar_t out_dir[1024];
     wchar_t summary[512];
     AlignPreviewImg *preview_roi; /* [n_frames] */

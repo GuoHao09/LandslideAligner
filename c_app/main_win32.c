@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 
 #include "align_core.h"
 
@@ -50,10 +51,18 @@
 #define ID_CHK_ROI           308
 #define ID_CHK_FULL          309
 #define ID_CHK_ANA           310
+#define ID_BTN_REPORT_SETTINGS 311
 
 #define ID_BTN_RUN           401
 #define ID_BTN_OPEN_OUT      402
 #define ID_BTN_QUALITY       403
+#define ID_BTN_REPORT        404
+
+#define ID_REPORT_ENABLED   801
+#define ID_REPORT_UNIT      802
+#define ID_CAL_PIXELS       803
+#define ID_CAL_LENGTH       804
+#define ID_CAL_PICK         805
 
 #define ID_VIEW_RAW          501
 #define ID_VIEW_ALIGNED      502
@@ -86,7 +95,8 @@ typedef enum {
     DRAW_SUBJECT,
     DRAW_SENSOR,
     DRAW_SCENE,
-    DRAW_ROI
+    DRAW_ROI,
+    DRAW_CALIBRATION
 } DrawMode;
 
 typedef enum {
@@ -107,6 +117,7 @@ typedef struct {
     HWND h_combo_mode, h_edit_f, h_edit_k1, h_edit_k2, h_edit_out, h_combo_fmt;
     HWND h_chk_roi, h_chk_full, h_chk_ana, h_btn_run, h_btn_open;
     HWND h_btn_quality, h_btn_open_project, h_btn_save_project;
+    HWND h_btn_report;
     HWND h_btn_view_raw, h_btn_view_aligned, h_btn_view_ana, h_btn_blink;
     HWND h_shape_btns[2];
     HWND h_draw_btns[5];
@@ -118,6 +129,8 @@ typedef struct {
     int ref_index;
     int cur_index;
     int orig_w, orig_h;
+    int export_displacement, displacement_unit;
+    double calibration_pixel_length, calibration_physical_length;
 
     /* Regions (in original image coords) */
     int has_subject;
@@ -171,10 +184,130 @@ static void canvas_fit_to_window(void);
 static void append_log(const wchar_t *line);
 static void clear_result_state(void);
 static void clear_all_images(void);
+static HWND make_ctrl(const wchar_t *cls, const wchar_t *txt, DWORD style, int x, int y, int w, int h, HWND parent, int id, HFONT font);
+
+static void reset_calibration(void) {
+    g_app.displacement_unit = 0;
+    g_app.calibration_pixel_length = 0;
+    g_app.calibration_physical_length = 0;
+}
 
 static void invalidate_quality(void) {
     g_app.quality_current = 0;
     if (g_app.h_btn_quality) EnableWindow(g_app.h_btn_quality, FALSE);
+}
+
+static int read_positive_length(HWND dialog, int id, double *value) {
+    wchar_t text[128], *end;
+    GetDlgItemTextW(dialog, id, text, 128);
+    *value = wcstod(text, &end);
+    if (end == text) return 0;
+    while (iswspace(*end)) ++end;
+    return !*end && isfinite(*value) && *value > 0 && *value <= 1e12;
+}
+
+static void update_calibration_controls(HWND dialog) {
+    int enabled = IsDlgButtonChecked(dialog, ID_REPORT_ENABLED) == BST_CHECKED;
+    int physical = enabled && SendDlgItemMessageW(dialog, ID_REPORT_UNIT, CB_GETCURSEL, 0, 0) != 0;
+    EnableWindow(GetDlgItem(dialog, ID_REPORT_UNIT), enabled);
+    EnableWindow(GetDlgItem(dialog, ID_CAL_PIXELS), physical);
+    EnableWindow(GetDlgItem(dialog, ID_CAL_LENGTH), physical);
+}
+
+static LRESULT CALLBACK ReportSettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND) {
+        int id = LOWORD(wp);
+        if (id == ID_REPORT_UNIT || id == ID_REPORT_ENABLED) {
+            update_calibration_controls(hwnd);
+        } else if (id == IDOK) {
+            int enabled = IsDlgButtonChecked(hwnd, ID_REPORT_ENABLED) == BST_CHECKED;
+            int unit = (int)SendDlgItemMessageW(hwnd, ID_REPORT_UNIT, CB_GETCURSEL, 0, 0);
+            double pixels = g_app.calibration_pixel_length, length = g_app.calibration_physical_length;
+            if (enabled && unit != 0 &&
+                (!read_positive_length(hwnd, ID_CAL_PIXELS, &pixels) ||
+                 !read_positive_length(hwnd, ID_CAL_LENGTH, &length) || !isfinite(length / pixels) || length / pixels <= 0)) {
+                MessageBoxW(hwnd, L"请选择物理单位，并填写大于零的物体像素长度与实际长度。", L"标定无效", MB_ICONWARNING);
+                return 0;
+            }
+            g_app.export_displacement = enabled;
+            g_app.displacement_unit = unit;
+            g_app.calibration_pixel_length = pixels;
+            g_app.calibration_physical_length = length;
+            invalidate_quality();
+            DestroyWindow(hwnd);
+        } else if (id == IDCANCEL) {
+            DestroyWindow(hwnd);
+        } else if (id == ID_CAL_PICK && g_app.has_result) {
+            g_app.export_displacement = IsDlgButtonChecked(hwnd, ID_REPORT_ENABLED) == BST_CHECKED;
+            g_app.displacement_unit = (int)SendDlgItemMessageW(hwnd, ID_REPORT_UNIT, CB_GETCURSEL, 0, 0);
+            double length;
+            if (read_positive_length(hwnd, ID_CAL_LENGTH, &length)) g_app.calibration_physical_length = length;
+            g_app.draw_mode = DRAW_CALIBRATION;
+            g_app.view_mode = VIEW_ALIGNED;
+            g_app.cur_index = g_app.result.ref_index;
+            g_app.blinking = 0;
+            KillTimer(g_app.hwnd, TIMER_BLINK);
+            SetWindowTextW(g_app.h_btn_blink, L"轮播");
+            CheckRadioButton(g_app.hwnd, ID_VIEW_RAW, ID_VIEW_ANA, ID_VIEW_ALIGNED);
+            refresh_file_list();
+            canvas_fit_to_window();
+            SetWindowTextW(g_app.h_status, L"标定物体：在对齐参考图拖拽两个端点");
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void show_report_settings(HWND owner) {
+    const wchar_t *cls = L"LandslideReportSettings";
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = ReportSettingsProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = cls;
+    RegisterClassW(&wc);
+    RECT rect;
+    GetWindowRect(owner, &rect);
+    HWND dialog = CreateWindowExW(WS_EX_DLGMODALFRAME, cls, L"位移报告与物体标定",
+        WS_CAPTION | WS_SYSMENU, rect.left + 120, rect.top + 120, 490, 290, owner, NULL, wc.hInstance, NULL);
+    if (!dialog) return;
+    make_ctrl(L"BUTTON", L"导出位移测量报告 (HTML / CSV / JSON)", BS_AUTOCHECKBOX | WS_TABSTOP,
+        16, 15, 440, 24, dialog, ID_REPORT_ENABLED, g_app.font_ui);
+    CheckDlgButton(dialog, ID_REPORT_ENABLED, g_app.export_displacement ? BST_CHECKED : BST_UNCHECKED);
+    make_ctrl(L"STATIC", L"位移单位：", 0, 16, 55, 195, 22, dialog, 0, g_app.font_ui);
+    HWND combo = make_ctrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 218, 51, 235, 120,
+        dialog, ID_REPORT_UNIT, g_app.font_ui);
+    const wchar_t *unit_names[] = {L"px", L"mm", L"cm", L"m"};
+    for (int i = 0; i < 4; ++i) SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)unit_names[i]);
+    SendMessageW(combo, CB_SETCURSEL, g_app.displacement_unit, 0);
+    make_ctrl(L"STATIC", L"对齐参考图物体长度 (px)：", 0, 16, 90, 200, 24, dialog, 0, g_app.font_ui);
+    make_ctrl(L"STATIC", L"物体实际长度 (所选单位)：", 0, 16, 125, 200, 24, dialog, 0, g_app.font_ui);
+    wchar_t value[64];
+    swprintf(value, 64, L"%.12g", g_app.calibration_pixel_length);
+    make_ctrl(L"EDIT", value, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 218, 86, 235, 25,
+        dialog, ID_CAL_PIXELS, g_app.font_ui);
+    swprintf(value, 64, L"%.12g", g_app.calibration_physical_length);
+    make_ctrl(L"EDIT", value, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 218, 121, 235, 25,
+        dialog, ID_CAL_LENGTH, g_app.font_ui);
+    HWND pick = make_ctrl(L"BUTTON", L"拾取标定物体端点...", WS_TABSTOP, 218, 157, 235, 28,
+        dialog, ID_CAL_PICK, g_app.font_ui);
+    EnableWindow(pick, g_app.has_result && g_app.result.preview_roi != NULL);
+    make_ctrl(L"BUTTON", L"确定", BS_DEFPUSHBUTTON | WS_TABSTOP, 270, 204, 86, 28, dialog, IDOK, g_app.font_ui);
+    make_ctrl(L"BUTTON", L"取消", WS_TABSTOP, 367, 204, 86, 28, dialog, IDCANCEL, g_app.font_ui);
+    update_calibration_controls(dialog);
+    EnableWindow(owner, FALSE);
+    ShowWindow(dialog, SW_SHOW);
+    MSG message;
+    while (IsWindow(dialog) && GetMessageW(&message, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(dialog, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    EnableWindow(owner, TRUE);
+    SetActiveWindow(owner);
 }
 
 static void project_write_int(const wchar_t *file, const wchar_t *section, const wchar_t *key, int value) {
@@ -274,6 +407,10 @@ static void save_project(HWND hwnd) {
     project_write_int(path, L"Settings", L"ExportRoi", (int)SendMessageW(g_app.h_chk_roi, BM_GETCHECK, 0, 0));
     project_write_int(path, L"Settings", L"ExportFull", (int)SendMessageW(g_app.h_chk_full, BM_GETCHECK, 0, 0));
     project_write_int(path, L"Settings", L"ExportAnaglyph", (int)SendMessageW(g_app.h_chk_ana, BM_GETCHECK, 0, 0));
+    project_write_int(path, L"Settings", L"ExportDisplacement", g_app.export_displacement);
+    project_write_int(path, L"Settings", L"DisplacementUnit", g_app.displacement_unit);
+    project_write_double(path, L"Settings", L"CalibrationPixels", g_app.calibration_pixel_length);
+    project_write_double(path, L"Settings", L"CalibrationLength", g_app.calibration_physical_length);
     project_write_int(path, L"Regions", L"HasSubject", g_app.has_subject);
     project_write_polygon(path, L"Subject", g_app.has_subject ? &g_app.subject_poly : NULL);
     project_write_int(path, L"Regions", L"SensorCount", g_app.n_sensor);
@@ -391,6 +528,13 @@ static void open_project(HWND hwnd) {
     GetPrivateProfileStringW(L"Settings", L"F", L"0", text, 64, path); SetWindowTextW(g_app.h_edit_f, text);
     GetPrivateProfileStringW(L"Settings", L"K1", L"-0.09", text, 64, path); SetWindowTextW(g_app.h_edit_k1, text);
     GetPrivateProfileStringW(L"Settings", L"K2", L"0.005", text, 64, path); SetWindowTextW(g_app.h_edit_k2, text);
+    g_app.export_displacement = GetPrivateProfileIntW(L"Settings", L"ExportDisplacement", 1, path) != 0;
+    int unit = GetPrivateProfileIntW(L"Settings", L"DisplacementUnit", 0, path);
+    g_app.displacement_unit = unit >= 0 && unit <= 3 ? unit : 0;
+    GetPrivateProfileStringW(L"Settings", L"CalibrationPixels", L"0", text, 64, path);
+    g_app.calibration_pixel_length = _wtof(text);
+    GetPrivateProfileStringW(L"Settings", L"CalibrationLength", L"0", text, 64, path);
+    g_app.calibration_physical_length = _wtof(text);
     clear_result_state();
     refresh_file_list();
     g_app.view_mode = VIEW_RAW; CheckRadioButton(hwnd, ID_VIEW_RAW, ID_VIEW_ANA, ID_VIEW_RAW);
@@ -549,6 +693,7 @@ static void clear_result_state(void) {
     EnableWindow(g_app.h_btn_view_aligned, FALSE);
     EnableWindow(g_app.h_btn_view_ana, FALSE);
     EnableWindow(g_app.h_btn_open, FALSE);
+    EnableWindow(g_app.h_btn_report, FALSE);
 }
 
 static void cancel_active_polygon(int silent) {
@@ -563,6 +708,7 @@ static void cancel_active_polygon(int silent) {
 }
 
 static void clear_all_images(void) {
+    reset_calibration();
     cancel_active_polygon(1);
     invalidate_dib_cache();
     if (g_app.blinking) {
@@ -1076,8 +1222,8 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
                 return TRUE;
             }
-            if (g_app.draw_mode != DRAW_PAN && g_app.view_mode == VIEW_RAW &&
-                g_app.cur_index == g_app.ref_index && g_app.n_images > 0) {
+            if (g_app.draw_mode == DRAW_CALIBRATION || (g_app.draw_mode != DRAW_PAN && g_app.view_mode == VIEW_RAW &&
+                g_app.cur_index == g_app.ref_index && g_app.n_images > 0)) {
                 SetCursor(LoadCursorW(NULL, IDC_CROSS));
                 return TRUE;
             }
@@ -1176,7 +1322,12 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HPEN pen = CreatePen(PS_DASH, 2, col);
                 HPEN oldp = (HPEN)SelectObject(mem, pen);
                 HBRUSH oldb = (HBRUSH)SelectObject(mem, GetStockObject(NULL_BRUSH));
-                Rectangle(mem, g_app.drag_start.x, g_app.drag_start.y, g_app.drag_cur.x, g_app.drag_cur.y);
+                if (g_app.draw_mode == DRAW_CALIBRATION) {
+                    MoveToEx(mem, g_app.drag_start.x, g_app.drag_start.y, NULL);
+                    LineTo(mem, g_app.drag_cur.x, g_app.drag_cur.y);
+                } else {
+                    Rectangle(mem, g_app.drag_start.x, g_app.drag_start.y, g_app.drag_cur.x, g_app.drag_cur.y);
+                }
                 SelectObject(mem, oldb);
                 SelectObject(mem, oldp);
                 DeleteObject(pen);
@@ -1286,7 +1437,11 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN: {
         POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
         SetFocus(hwnd);
-        if (g_app.draw_mode == DRAW_PAN || g_app.view_mode != VIEW_RAW || g_app.cur_index != g_app.ref_index) {
+        if (g_app.draw_mode == DRAW_CALIBRATION &&
+            (!g_app.has_result || g_app.view_mode != VIEW_ALIGNED || g_app.cur_index != g_app.result.ref_index))
+            g_app.draw_mode = DRAW_PAN;
+        if (g_app.draw_mode != DRAW_CALIBRATION &&
+            (g_app.draw_mode == DRAW_PAN || g_app.view_mode != VIEW_RAW || g_app.cur_index != g_app.ref_index)) {
             SetCapture(hwnd);
             g_app.drag_start = pt;
             g_app.drag_cur = pt;
@@ -1373,6 +1528,15 @@ static LRESULT CALLBACK CanvasProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
                 screen_to_img_pt(g_app.drag_start, lw, lh, img->width, img->height, &x1, &y1);
                 screen_to_img_pt(g_app.drag_cur, lw, lh, img->width, img->height, &x2, &y2);
+                if (g_app.draw_mode == DRAW_CALIBRATION) {
+                    g_app.calibration_pixel_length = hypot((double)(x2 - x1), (double)(y2 - y1));
+                    g_app.draw_mode = DRAW_PAN;
+                    CheckRadioButton(g_app.hwnd, ID_DRAW_PAN, ID_DRAW_ROI, ID_DRAW_PAN);
+                    invalidate_quality();
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    show_report_settings(g_app.hwnd);
+                    return 0;
+                }
                 if (x1 > x2) { int t = x1; x1 = x2; x2 = t; }
                 if (y1 > y2) { int t = y1; y1 = y2; y2 = t; }
                 if (x2 - x1 >= 8 && y2 - y1 >= 8) {
@@ -1461,8 +1625,15 @@ static void start_or_cancel(void) {
     }
     int exp_roi = (SendMessageW(g_app.h_chk_roi, BM_GETCHECK, 0, 0) == BST_CHECKED);
     int exp_full = (SendMessageW(g_app.h_chk_full, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    if (!exp_roi && !exp_full) {
-        MessageBoxW(g_app.hwnd, L"请至少勾选导出 ROI 裁剪图或全幅面对齐图。", L"提示", MB_ICONWARNING);
+    int exp_ana = SendMessageW(g_app.h_chk_ana, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    if (!exp_roi && !exp_full && !exp_ana && !g_app.export_displacement) {
+        MessageBoxW(g_app.hwnd, L"请至少选择一项图像或位移报告导出。", L"提示", MB_ICONWARNING);
+        return;
+    }
+    if (g_app.export_displacement && g_app.displacement_unit != 0 &&
+        (!isfinite(g_app.calibration_pixel_length) || g_app.calibration_pixel_length <= 0 ||
+         !isfinite(g_app.calibration_physical_length) || g_app.calibration_physical_length <= 0)) {
+        MessageBoxW(g_app.hwnd, L"请先在「位移报告与标定」中完成物体长度标定。", L"标定无效", MB_ICONWARNING);
         return;
     }
 
@@ -1498,6 +1669,10 @@ static void start_or_cancel(void) {
     job->cfg.export_roi = exp_roi;
     job->cfg.export_anaglyph = (SendMessageW(g_app.h_chk_ana, BM_GETCHECK, 0, 0) == BST_CHECKED);
     job->cfg.export_metadata = 1;
+    job->cfg.export_displacement = g_app.export_displacement;
+    job->cfg.displacement_unit = g_app.displacement_unit;
+    job->cfg.calibration_pixel_length = g_app.calibration_pixel_length;
+    job->cfg.calibration_physical_length = g_app.calibration_physical_length;
 
     InterlockedExchange(&g_app.cancel_flag, 0);
     g_app.running = 1;
@@ -1626,6 +1801,8 @@ static void build_controls(HWND hwnd) {
 
     g_app.h_chk_roi = make_ctrl(L"BUTTON", L"导出零黑边滑坡 ROI 裁剪图（DIC 推荐）", BS_AUTOCHECKBOX, x + 12, y + 153, 316, 22, hwnd, ID_CHK_ROI, g_app.font_ui);
     g_app.h_chk_full = make_ctrl(L"BUTTON", L"导出全幅面对齐图", BS_AUTOCHECKBOX, x + 12, y + 178, 316, 22, hwnd, ID_CHK_FULL, g_app.font_ui);
+    SetWindowPos(g_app.h_chk_full, NULL, x + 12, y + 178, 155, 22, SWP_NOZORDER);
+    make_ctrl(L"BUTTON", L"位移报告与标定...", 0, x + 172, y + 176, 156, 25, hwnd, ID_BTN_REPORT_SETTINGS, g_app.font_ui);
     g_app.h_chk_ana = make_ctrl(L"BUTTON", L"导出红青叠影验证图 (PNG + PDF)", BS_AUTOCHECKBOX, x + 12, y + 203, 316, 22, hwnd, ID_CHK_ANA, g_app.font_ui);
     SendMessageW(g_app.h_chk_roi, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(g_app.h_chk_full, BM_SETCHECK, BST_CHECKED, 0);
@@ -1637,9 +1814,11 @@ static void build_controls(HWND hwnd) {
     g_app.h_btn_run = make_ctrl(L"BUTTON", L"开始对齐并导出", 0, x + 12, y + 23, 316, 33, hwnd, ID_BTN_RUN, g_app.font_bold);
     g_app.h_btn_open = make_ctrl(L"BUTTON", L"打开导出目录", 0, x + 12, y + 62, 316, 27, hwnd, ID_BTN_OPEN_OUT, g_app.font_ui);
     EnableWindow(g_app.h_btn_open, FALSE);
-    SetWindowPos(g_app.h_btn_open, NULL, x + 12, y + 62, 150, 27, SWP_NOZORDER);
-    g_app.h_btn_quality = make_ctrl(L"BUTTON", L"配准质量诊断", 0, x + 170, y + 62, 158, 27, hwnd, ID_BTN_QUALITY, g_app.font_ui);
+    SetWindowPos(g_app.h_btn_open, NULL, x + 12, y + 62, 104, 27, SWP_NOZORDER);
+    g_app.h_btn_quality = make_ctrl(L"BUTTON", L"配准质量诊断", 0, x + 122, y + 62, 104, 27, hwnd, ID_BTN_QUALITY, g_app.font_ui);
     EnableWindow(g_app.h_btn_quality, FALSE);
+    g_app.h_btn_report = make_ctrl(L"BUTTON", L"位移测量报告", 0, x + 232, y + 62, 96, 27, hwnd, ID_BTN_REPORT, g_app.font_ui);
+    EnableWindow(g_app.h_btn_report, FALSE);
 
     /* Right preview toolbar */
     g_app.h_btn_view_raw = make_ctrl(L"BUTTON", L"原图与框选", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP, 0, 0, 80, 28, hwnd, ID_VIEW_RAW, g_app.font_ui);
@@ -1749,6 +1928,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             EnableWindow(g_app.h_btn_view_aligned, TRUE);
             EnableWindow(g_app.h_btn_view_ana, TRUE);
             EnableWindow(g_app.h_btn_open, TRUE);
+            EnableWindow(g_app.h_btn_report, g_app.result.has_displacement_report);
             SetWindowTextW(g_app.h_status, g_app.result.summary);
             SendMessageW(g_app.h_prog, PBM_SETPOS, 100, 0);
             if (g_app.cur_index == g_app.ref_index && g_app.n_images >= 2) {
@@ -1787,6 +1967,14 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             save_project(hwnd);
         } else if (id == ID_BTN_QUALITY) {
             show_quality_diagnostics(hwnd);
+        } else if (id == ID_BTN_REPORT_SETTINGS) {
+            if (!g_app.running) show_report_settings(hwnd);
+        } else if (id == ID_BTN_REPORT && g_app.has_result && g_app.result.has_displacement_report) {
+            wchar_t file[1200];
+            swprintf(file, 1200, L"%ls\\displacement_report.html", g_app.result.out_dir);
+            if (GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES)
+                ShellExecuteW(hwnd, L"open", file, NULL, NULL, SW_SHOWNORMAL);
+            else MessageBoxW(hwnd, L"报告文件不存在，请重新执行导出。", L"报告不存在", MB_ICONWARNING);
         } else if (id == ID_LIST_FILES && code == LBN_SELCHANGE) {
             int sel = (int)SendMessageW(g_app.h_list, LB_GETCURSEL, 0, 0);
             if (sel >= 0 && sel < g_app.n_images) {
@@ -1843,6 +2031,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             refresh_file_list();
             InvalidateRect(g_app.canvas, NULL, FALSE);
         } else if (id == ID_BTN_SET_REF && g_app.n_images > 0) {
+            if (g_app.ref_index != g_app.cur_index) reset_calibration();
             g_app.ref_index = g_app.cur_index;
             clear_result_state();
             refresh_file_list();
@@ -1865,6 +2054,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             clear_result_state(); refresh_file_list();
         } else if (id == ID_BTN_REMOVE && g_app.n_images > 0) {
             int i = g_app.cur_index;
+            if (i == g_app.ref_index) reset_calibration();
             free(g_app.img_paths[i]);
             align_free_preview(&g_app.raw_cache[i]);
             for (int j = i; j < g_app.n_images - 1; ++j) {
@@ -2095,6 +2285,7 @@ static int run_cli_mode(const wchar_t *in_dir, const wchar_t *out_dir, int mode,
     cfg->export_roi = 1;
     cfg->export_anaglyph = 1;
     cfg->export_metadata = 1;
+    cfg->export_displacement = 1;
 
     AlignResultC res = {0};
     wchar_t err[512] = {0};
@@ -2134,6 +2325,7 @@ static int save_window_screenshot(HWND hwnd, const wchar_t *png_path) {
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
+    g_app.export_displacement = 1;
     (void)hPrev; (void)lpCmd;
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -2216,6 +2408,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (g_app.draw_mode == DRAW_CALIBRATION && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            g_app.draw_mode = DRAW_PAN;
+            g_app.dragging_box = 0;
+            ReleaseCapture();
+            InvalidateRect(g_app.canvas, NULL, FALSE);
+            continue;
+        }
         if (g_app.poly_active && msg.message == WM_KEYDOWN) {
             if (msg.wParam == VK_ESCAPE) {
                 cancel_active_polygon(0);

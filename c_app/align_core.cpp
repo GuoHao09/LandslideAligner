@@ -1,5 +1,6 @@
 #include "align_core.h"
 #include "ba_solver.h"
+#include "displacement_report.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1290,6 +1291,7 @@ int align_run_c(
             return -1;
         }
         std::memset(out_res, 0, sizeof(AlignResultC));
+        if (cfg->export_displacement) displacement_scale_c(*cfg);
 
         int n_cams = cfg->n_images;
         int ref_orig = std::max(0, std::min(n_cams - 1, cfg->ref_index));
@@ -2175,6 +2177,28 @@ int align_run_c(
             out_res->preview_roi[orig_i] = mat_to_preview_rgb(im_roi, 1400);
         }
 
+        if (cfg->export_displacement) {
+            prog(92, L"正在测量主体位移并导出报告...");
+            cv::Mat raw_mask(h0, w0, CV_8U, cv::Scalar(0));
+            fill_poly_mask(raw_mask, subject_poly, 0, 0, 255);
+            for (const auto &p : sensor_masks) fill_poly_mask(raw_mask, p, 0, 0, 0);
+            for (const auto &p : scene_masks) fill_poly_mask(raw_mask, p, 0, 0, 0);
+            cv::Mat mx, my, mask, valid_mask;
+            cv::initUndistortRectifyMap(K_opt, D_opt, cv::Mat(), K_opt, raw_mask.size(), CV_32FC1, mx, my);
+            cv::remap(raw_mask, mask, mx, my, cv::INTER_NEAREST);
+            valid_overlap.convertTo(valid_mask, CV_8U, 255);
+            cv::bitwise_and(mask, valid_mask, mask);
+            cv::erode(mask, mask, cv::Mat::ones(9, 9, CV_8U));
+            std::vector<cv::Mat> ordered;
+            for (int i = 0; i < n_cams; ++i) ordered.push_back(aligned[inv_map[i]]);
+            AlignConfigC report_cfg = *cfg;
+            report_cfg.mode = mode_used;
+            if (!export_displacement_report_cxx(ordered, orig_names, ref_orig, mask, valid_mask,
+                                                report_cfg, out_dir, cancel_cb, userdata)) return 1;
+            out_res->has_displacement_report = 1;
+            logw(L"已导出位移测量报告: displacement_report.html / .csv / .json");
+        }
+
         if (cfg->export_anaglyph) {
             prog(95, L"正在生成红青叠影验证图 (PNG + PDF)...");
             export_anaglyph_sheet(
@@ -2196,6 +2220,7 @@ int align_run_c(
                 ss << "  \"roi_crop_xyxy\": [" << cx0 << ", " << cy0 << ", " << cx1 << ", " << cy1 << "],\n";
                 ss << "  \"roi_size\": [" << (cx1 - cx0) << ", " << (cy1 - cy0) << "],\n";
                 ss << "  \"roi_invalid_oob_px\": " << invalid_oob << ",\n";
+                ss << "  \"has_displacement_report\": " << (out_res->has_displacement_report ? "true" : "false") << ",\n";
                 ss << "  \"f\": " << out_res->f_opt << ", \"k1\": " << out_res->k1_opt << ", \"k2\": " << out_res->k2_opt << ",\n";
                 ss << "  \"ba_median_px\": " << ba_med_all << ",\n";
                 ss << "  \"quad_err_med_abs_px\": " << quad_med << ",\n";

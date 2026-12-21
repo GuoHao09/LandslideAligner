@@ -14,6 +14,7 @@ add_executable(LandslideAligner WIN32
     main_win32.c
     ba_solver.c
     align_core.cpp
+    displacement_report.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/app.rc
 )
 

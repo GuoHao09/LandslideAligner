@@ -25,6 +25,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix
+from displacement_report import displacement_scale, export_displacement_report, measure_displacements
 
 plt.rcParams["pdf.fonttype"] = 42
 plt.rcParams["ps.fonttype"] = 42
@@ -205,6 +206,10 @@ class AlignConfig:
     export_anaglyph: bool = True
     export_gif: bool = False
     export_metadata: bool = True
+    export_displacement: bool = True
+    displacement_unit: str = "px"
+    calibration_pixel_length: float = 0.0
+    calibration_physical_length: float = 0.0
 
 
 @dataclass
@@ -226,6 +231,8 @@ class AlignmentResult:
     per_frame_metrics: List[Dict]
     surface_metrics: Dict
     summary_text: str
+    displacement_report_paths: Dict[str, str] = field(default_factory=dict)
+    displacement_metrics: List[Dict] = field(default_factory=list)
     preview_full_rgb: List[np.ndarray] = field(default_factory=list)
     preview_roi_rgb: List[np.ndarray] = field(default_factory=list)
 
@@ -1253,6 +1260,10 @@ def run_alignment(
             raise CancelledError("用户已取消对齐任务。")
 
     paths = [str(Path(p)) for p in config.image_paths]
+    if config.export_displacement:
+        displacement_scale(
+            config.displacement_unit, config.calibration_pixel_length, config.calibration_physical_length,
+        )
     if len(paths) < 2:
         raise ValueError("至少需要导入 2 张图像才能执行对齐。")
     ref_orig = int(np.clip(config.ref_index, 0, len(paths) - 1))
@@ -1646,6 +1657,12 @@ def run_alignment(
     valid_overlap = np.ones((h0, w0), dtype=bool)
     z_lo = max(1.0, 0.4 * surface_metrics.get("Z_p5", 3.0)) if mode_used == "3d_surface" else 1.5
     z_hi = max(15.0, 2.2 * surface_metrics.get("Z_p95", 20.0)) if mode_used == "3d_surface" else 60.0
+    measurement_mask = None
+    if config.export_displacement:
+        raw_mask = np.zeros((h0, w0), dtype=np.uint8)
+        cv2.fillPoly(raw_mask, [np.asarray(subject_poly, dtype=np.int32)], 255)
+        for poly in sensor_polys + scene_polys:
+            cv2.fillPoly(raw_mask, [np.asarray(poly, dtype=np.int32)], 0)
 
     for k in range(n_cams):
         check_cancel()
@@ -1664,6 +1681,8 @@ def run_alignment(
         )
         valid_k = (mx >= 1.0) & (mx <= w0 - 2.0) & (my >= 1.0) & (my <= h0 - 2.0)
         valid_overlap &= valid_k
+        if config.export_displacement and k == 0:
+            measurement_mask = cv2.remap(raw_mask, mx, my, cv2.INTER_NEAREST)
         aligned_internal.append(warped)
         emit_progress(74 + int(14 * (k + 1) / n_cams), f"重采样完成 ({k+1}/{n_cams}): {Path(paths[order_orig[k]]).name}")
 
@@ -1739,6 +1758,24 @@ def run_alignment(
         m_row.update(ba_cam_stats.get(int_i, {}))
         per_frame_metrics.append(m_row)
 
+    report_paths: Dict[str, str] = {}
+    displacement_metrics: List[Dict] = []
+    if config.export_displacement:
+        emit_progress(92, "正在测量主体位移并导出报告...")
+        valid_mask = valid_overlap.astype(np.uint8) * 255
+        measurement_mask = cv2.bitwise_and(measurement_mask, valid_mask)
+        measurement_mask = cv2.erode(measurement_mask, np.ones((9, 9), dtype=np.uint8))
+        displacement_metrics = measure_displacements(
+            [aligned_internal[inv_map[i]] for i in range(n_cams)],
+            orig_names, ref_orig, measurement_mask, valid_mask, check_cancel,
+        )
+        check_cancel()
+        report_paths = export_displacement_report(
+            out_dir, displacement_metrics, ref_orig, mode_used, config.displacement_unit,
+            config.calibration_pixel_length, config.calibration_physical_length,
+        )
+        emit_log(f"已导出位移测量报告 (HTML / CSV / JSON)，单位：{config.displacement_unit}")
+
     anaglyph_png = None
     anaglyph_pdf = None
     if config.export_anaglyph:
@@ -1778,6 +1815,8 @@ def run_alignment(
             "D": D_opt.tolist(),
             "surface_metrics": surface_metrics,
             "frames": per_frame_metrics,
+            "displacement_report_paths": report_paths,
+            "displacement_unit": config.displacement_unit if config.export_displacement else None,
         }
         with open(meta_path_obj, "w", encoding="utf-8") as fp:
             json.dump(meta, fp, indent=2, ensure_ascii=False)
@@ -1831,6 +1870,8 @@ def run_alignment(
         per_frame_metrics=per_frame_metrics,
         surface_metrics=surface_metrics,
         summary_text=summary,
+        displacement_report_paths=report_paths,
+        displacement_metrics=displacement_metrics,
         preview_full_rgb=preview_full_rgb,
         preview_roi_rgb=preview_roi_rgb,
     )

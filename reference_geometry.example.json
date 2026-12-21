@@ -1,0 +1,24 @@
+{
+  "format": "LandslideAlignerIndependentGeometry",
+  "version": 1,
+  "reference_image": "EXAMPLE_ONLY_ref.png",
+  "width": 640,
+  "height": 480,
+  "provenance": "EXAMPLE ONLY: replace with independently measured calibration, reference surface and static controls.",
+  "f": 500.0,
+  "cx": 320.0,
+  "cy": 240.0,
+  "k1": 0.0,
+  "k2": 0.0,
+  "inverse_depth": [0.1, 0.0, 0.0, 0.0, 0.0, 0.0],
+  "static_points": [
+    [-5.0, -3.2, 10.0], [-5.5, -1.76, 11.0], [-6.0, 0.0, 12.0],
+    [-5.0, 1.6, 10.0], [-5.5, 3.52, 11.0],
+    [-4.56, -3.84, 12.0], [-3.8, -1.6, 10.0], [-4.18, 0.0, 11.0],
+    [-4.56, 1.92, 12.0], [-3.8, 3.2, 10.0],
+    [4.18, -3.52, 11.0], [4.56, -1.92, 12.0], [3.8, 0.0, 10.0],
+    [4.18, 1.76, 11.0], [4.56, 3.84, 12.0],
+    [5.0, -3.2, 10.0], [5.5, -1.76, 11.0], [6.0, 0.0, 12.0],
+    [5.0, 1.6, 10.0], [5.5, 3.52, 11.0]
+  ]
+}

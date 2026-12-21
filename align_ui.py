@@ -905,6 +905,12 @@ class AlignMainWindow(QMainWindow):
             except ValueError:
                 value, relative = str(image), False
             entries.append({"path": value, "relative": relative})
+        geometry_path = self.geometry_edit.text().strip()
+        if geometry_path:
+            try:
+                geometry_path = os.path.relpath(geometry_path, project_file.parent)
+            except ValueError:
+                geometry_path = str(Path(geometry_path).resolve())
         payload = {
             "format": "LandslideAlignerProject", "version": 1,
             "images": entries, "ref_index": self.ref_index,
@@ -915,6 +921,7 @@ class AlignMainWindow(QMainWindow):
             "settings": {
                 "mode": self.mode_combo.currentData(), "f_init": self.spin_f.value(),
                 "k1_init": self.spin_k1.value(), "k2_init": self.spin_k2.value(),
+                "reference_geometry_path": geometry_path,
                 "output_dir": self.out_edit.text(), "export_format": self.fmt_combo.currentData(),
                 "export_roi": self.chk_roi.isChecked(), "export_full": self.chk_full.isChecked(),
                 "export_anaglyph": self.chk_ana.isChecked(), "export_gif": self.chk_gif.isChecked(),
@@ -982,6 +989,8 @@ class AlignMainWindow(QMainWindow):
         self.spin_f.setValue(float(settings.get("f_init", 0.0)))
         self.spin_k1.setValue(float(settings.get("k1_init", -0.09)))
         self.spin_k2.setValue(float(settings.get("k2_init", 0.005)))
+        geometry_path = settings.get("reference_geometry_path", "")
+        self.geometry_edit.setText(str((project_file.parent / geometry_path).resolve()) if geometry_path else "")
         self.out_edit.setText(str(settings.get("output_dir", "")))
         fmt_index = self.fmt_combo.findData(settings.get("export_format", "png"))
         if fmt_index >= 0:
@@ -1021,8 +1030,16 @@ class AlignMainWindow(QMainWindow):
         table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
         for row_index, row in enumerate(metrics):
             count = int(row.get("n_static_obs", 0))
-            median_error = float(row.get("h_median_px", 0.0) if is_2d else row.get("ba_median_px", 0.0))
-            rmse = float(row.get("h_rmse_px", 0.0) if is_2d else row.get("ba_rmse_px", 0.0))
+            median_error = float(
+                row.get("h_median_px", row.get("ba_median_px", 0.0))
+                if is_2d
+                else row.get("ba_median_px", row.get("rot_median_px", row.get("h_median_px", 0.0)))
+            )
+            rmse = float(
+                row.get("h_rmse_px", row.get("ba_rmse_px", 0.0))
+                if is_2d
+                else row.get("ba_rmse_px", row.get("rot_rmse_px", row.get("h_rmse_px", 0.0)))
+            )
             if is_2d:
                 matches = int(row.get("n_static_matches", count))
                 ratio = float(row.get("static_inlier_ratio", 1.0 if row.get("is_ref") else 0.0))
@@ -1140,9 +1157,22 @@ class AlignMainWindow(QMainWindow):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("三维曲面补偿配准（推荐）", "3d_surface")
+        self.mode_combo.addItem("三维多期自标定与视差补偿（推荐，仅需图像）", "3d_surface")
         self.mode_combo.addItem("二维静态背景单应性（快速）", "2d_homography")
         form.addRow("配准模式：", self.mode_combo)
+        geometry_row = QHBoxLayout()
+        self.geometry_edit = QLineEdit()
+        self.geometry_edit.setPlaceholderText("留空则仅通过多期图像自动标定")
+        geometry_browse = QPushButton("浏览...")
+        def choose_geometry():
+            path, _ = QFileDialog.getOpenFileName(self, "参考几何（可选）", "", "Geometry (*.json)")
+            if path:
+                self.geometry_edit.setText(path)
+        geometry_browse.clicked.connect(choose_geometry)
+        geometry_row.addWidget(self.geometry_edit, 1)
+        geometry_row.addWidget(geometry_browse)
+        form.addRow("参考几何（可选）：", geometry_row)
+        self.geometry_edit.textChanged.connect(self._invalidate_quality)
 
         intr_row = QHBoxLayout()
         intr_row.setSpacing(4)
@@ -1710,6 +1740,7 @@ class AlignMainWindow(QMainWindow):
             image_paths=list(self.image_paths),
             ref_index=self.ref_index,
             mode=str(self.mode_combo.currentData()),
+            reference_geometry_path=self.geometry_edit.text().strip(),
             subject_box=polygon_bbox(self.subject_poly) if self.subject_poly else None,
             subject_polygon=list(self.subject_poly) if self.subject_poly else None,
             sensor_mask_polygons=[list(p) for p in self.sensor_mask_polys],

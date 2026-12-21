@@ -39,6 +39,15 @@ typedef struct {
     double *out_errs;        /* [n_obs], optional unweighted pixel error */
     int *out_iters;          /* optional */
     int *out_converged;      /* optional */
+    /* Optional v2 extensions (zero-init preserves legacy behavior): */
+    int fix_intrinsics;      /* 0=opt f,k1,k2; 1=fix all; 2=fix f, opt k1,k2 */
+    int use_cauchy;          /* 0=Huber, 1=Cauchy, 2=Soft-L1 */
+    double prior_f;
+    double w_f;
+    double prior_k1;
+    double w_k1;
+    double prior_k2;
+    double w_k2;
 } BAProblem;
 
 /* Returns 0 on success, non-zero on allocation/invalid input error. */
@@ -83,6 +92,53 @@ int fit_quadratic_surface_c(
     int axis,                 /* 0 or 1 */
     double out_coef[6],
     unsigned char *out_inliers
+);
+
+/* Fits weighted 3-DOF inverse-depth plane rho = c0 + c1*x + c2*y on static BA 3D points. */
+int fit_static_inverse_depth_plane_c(
+    int n_pts,
+    const double *X_ba,       /* [3 * n_pts] */
+    double f, double cx, double cy,
+    double sx1, double sy1, double sx2, double sy2,
+    int img_w, int img_h,
+    double out_coef[6],
+    double *out_rho_med,
+    double *out_perim_spread,
+    int *out_n_valid,
+    int *out_n_perim
+);
+
+typedef struct {
+    double alpha, beta;
+    double va[3], vb[3], vc[3]; /* world-frame rays R_k^T * d_k */
+    double Ca[3], Cb[3], Cc[3]; /* optical centers -R_k^T * t_k */
+    double e_hat[2];
+    double u_ref, v_ref;
+    double s_trip;
+} KinematicTripletC;
+
+typedef struct {
+    int is_quad;              /* 0=kg_idr_plane, 1=kg_idr_quadratic */
+    int n_triplets;
+    int n_inliers;
+    double coverage_frac;
+    double kin_med_px;
+    double kin_p90_px;
+    double plane_med_px;
+    double static_med_px;
+    double max_parallax_px;
+} KinematicFitStatsC;
+
+/* Fits exact 3-DOF plane or 6-DOF inverse-depth surface via KG-IDR matched-filter Soft-L1 LM. */
+int fit_kinematic_inverse_depth_c(
+    int n_obs,
+    const KinematicTripletC *obs,
+    const double c_static[6],
+    double f, double cx, double cy,
+    double sx1, double sy1, double sx2, double sy2,
+    double subject_area,
+    double out_coef[6],
+    KinematicFitStatsC *out_stats
 );
 
 /* Writes a minimal valid PDF 1.4 wrapping a JPEG byte stream (DCTDecode) with a vector border

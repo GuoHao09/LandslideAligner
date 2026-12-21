@@ -57,6 +57,7 @@ typedef struct {
     double f_init;   /* <= 0 -> auto (2200 * w / 3840) */
     double k1_init;
     double k2_init;
+    const wchar_t *reference_geometry_path; /* required independent geometry JSON for 3D */
     const wchar_t *output_dir;
     int export_format;
     int export_full;

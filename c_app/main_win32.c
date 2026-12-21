@@ -50,6 +50,8 @@
 #define ID_CHK_ROI           308
 #define ID_CHK_FULL          309
 #define ID_CHK_ANA           310
+#define ID_EDIT_GEOMETRY     311
+#define ID_BTN_GEOMETRY      312
 
 #define ID_BTN_RUN           401
 #define ID_BTN_OPEN_OUT      402
@@ -105,6 +107,7 @@ typedef struct {
     /* Controls */
     HWND h_list, h_lbl_frame, h_slider, h_prog, h_status, h_log;
     HWND h_combo_mode, h_edit_f, h_edit_k1, h_edit_k2, h_edit_out, h_combo_fmt;
+    HWND h_edit_geometry;
     HWND h_chk_roi, h_chk_full, h_chk_ana, h_btn_run, h_btn_open;
     HWND h_btn_quality, h_btn_open_project, h_btn_save_project;
     HWND h_btn_view_raw, h_btn_view_aligned, h_btn_view_ana, h_btn_blink;
@@ -267,6 +270,8 @@ static void save_project(HWND hwnd) {
     wchar_t text[1024];
     GetWindowTextW(g_app.h_edit_out, text, 1024);
     WritePrivateProfileStringW(L"Settings", L"OutputDir", text, path);
+    GetWindowTextW(g_app.h_edit_geometry, text, 1024);
+    WritePrivateProfileStringW(L"Settings", L"ReferenceGeometry", text, path);
     GetWindowTextW(g_app.h_edit_f, text, 64); project_write_double(path, L"Settings", L"F", _wtof(text));
     GetWindowTextW(g_app.h_edit_k1, text, 64); project_write_double(path, L"Settings", L"K1", _wtof(text));
     GetWindowTextW(g_app.h_edit_k2, text, 64); project_write_double(path, L"Settings", L"K2", _wtof(text));
@@ -388,6 +393,7 @@ static void open_project(HWND hwnd) {
     SendMessageW(g_app.h_chk_full, BM_SETCHECK, GetPrivateProfileIntW(L"Settings", L"ExportFull", BST_CHECKED, path), 0);
     SendMessageW(g_app.h_chk_ana, BM_SETCHECK, GetPrivateProfileIntW(L"Settings", L"ExportAnaglyph", BST_CHECKED, path), 0);
     GetPrivateProfileStringW(L"Settings", L"OutputDir", L"", text, 1024, path); SetWindowTextW(g_app.h_edit_out, text);
+    GetPrivateProfileStringW(L"Settings", L"ReferenceGeometry", L"", text, 1024, path); SetWindowTextW(g_app.h_edit_geometry, text);
     GetPrivateProfileStringW(L"Settings", L"F", L"0", text, 64, path); SetWindowTextW(g_app.h_edit_f, text);
     GetPrivateProfileStringW(L"Settings", L"K1", L"-0.09", text, 64, path); SetWindowTextW(g_app.h_edit_k1, text);
     GetPrivateProfileStringW(L"Settings", L"K2", L"0.005", text, 64, path); SetWindowTextW(g_app.h_edit_k2, text);
@@ -1419,6 +1425,7 @@ typedef struct {
     AlignConfigC cfg;
     wchar_t *paths[MAX_IMAGES];
     wchar_t out_dir[1024];
+    wchar_t geometry_path[1024];
     int ret;
     AlignResultC res;
     wchar_t err[512];
@@ -1470,6 +1477,7 @@ static void start_or_cancel(void) {
     WorkerJob *job = (WorkerJob *)calloc(1, sizeof(WorkerJob));
     for (int i = 0; i < g_app.n_images; ++i) job->paths[i] = _wcsdup(g_app.img_paths[i]);
     GetWindowTextW(g_app.h_edit_out, job->out_dir, 1024);
+    GetWindowTextW(g_app.h_edit_geometry, job->geometry_path, 1024);
 
     wchar_t tb[64];
     GetWindowTextW(g_app.h_edit_f, tb, 64); double f_v = _wtof(tb);
@@ -1492,6 +1500,7 @@ static void start_or_cancel(void) {
     job->cfg.f_init = f_v;
     job->cfg.k1_init = k1_v;
     job->cfg.k2_init = k2_v;
+    job->cfg.reference_geometry_path = job->geometry_path;
     job->cfg.output_dir = job->out_dir;
     job->cfg.export_format = (int)SendMessageW(g_app.h_combo_fmt, CB_GETCURSEL, 0, 0);
     job->cfg.export_full = exp_full;
@@ -1594,10 +1603,10 @@ static void build_controls(HWND hwnd) {
 
     /* Group 3: Settings */
     y = 462;
-    make_ctrl(L"BUTTON", L"3. 配准算法与导出设置", BS_GROUPBOX, x, y, lw, 234, hwnd, 0, g_app.font_bold);
+    make_ctrl(L"BUTTON", L"3. 配准算法与导出设置", BS_GROUPBOX, x, y, lw, 266, hwnd, 0, g_app.font_bold);
     make_ctrl(L"STATIC", L"算法模式：", 0, x + 12, y + 26, 72, 20, hwnd, 0, g_app.font_ui);
     g_app.h_combo_mode = make_ctrl(L"COMBOBOX", NULL, CBS_DROPDOWNLIST, x + 84, y + 22, 244, 100, hwnd, ID_COMBO_MODE, g_app.font_ui);
-    SendMessageW(g_app.h_combo_mode, CB_ADDSTRING, 0, (LPARAM)L"三维曲面补偿配准（推荐）");
+    SendMessageW(g_app.h_combo_mode, CB_ADDSTRING, 0, (LPARAM)L"三维多期自标定与视差补偿（推荐，仅需图像）");
     SendMessageW(g_app.h_combo_mode, CB_ADDSTRING, 0, (LPARAM)L"二维静态背景单应性（快速）");
     SendMessageW(g_app.h_combo_mode, CB_SETCURSEL, 0, 0);
 
@@ -1630,9 +1639,14 @@ static void build_controls(HWND hwnd) {
     SendMessageW(g_app.h_chk_roi, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(g_app.h_chk_full, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(g_app.h_chk_ana, BM_SETCHECK, BST_CHECKED, 0);
+    make_ctrl(L"STATIC", L"参考几何(选)：", 0, x + 12, y + 239, 72, 20, hwnd, 0, g_app.font_ui);
+    g_app.h_edit_geometry = make_ctrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER,
+                                      x + 84, y + 235, 184, 24, hwnd, ID_EDIT_GEOMETRY, g_app.font_ui);
+    SendMessageW(g_app.h_edit_geometry, EM_SETCUEBANNER, TRUE, (LPARAM)L"留空则自动标定");
+    make_ctrl(L"BUTTON", L"浏览...", 0, x + 272, y + 234, 56, 26, hwnd, ID_BTN_GEOMETRY, g_app.font_ui);
 
     /* Group 4: Run */
-    y = 704;
+    y = 736;
     make_ctrl(L"BUTTON", L"4. 执行与结果", BS_GROUPBOX, x, y, lw, 98, hwnd, 0, g_app.font_bold);
     g_app.h_btn_run = make_ctrl(L"BUTTON", L"开始对齐并导出", 0, x + 12, y + 23, 316, 33, hwnd, ID_BTN_RUN, g_app.font_bold);
     g_app.h_btn_open = make_ctrl(L"BUTTON", L"打开导出目录", 0, x + 12, y + 62, 316, 27, hwnd, ID_BTN_OPEN_OUT, g_app.font_ui);
@@ -1777,10 +1791,20 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int id = LOWORD(wp), code = HIWORD(wp);
         if ((id == ID_COMBO_MODE || id == ID_COMBO_FMT) && code == CBN_SELCHANGE) {
             invalidate_quality();
-        } else if ((id == ID_EDIT_F || id == ID_EDIT_K1 || id == ID_EDIT_K2 || id == ID_EDIT_OUT) && code == EN_CHANGE) {
+        } else if ((id == ID_EDIT_F || id == ID_EDIT_K1 || id == ID_EDIT_K2 || id == ID_EDIT_OUT || id == ID_EDIT_GEOMETRY) && code == EN_CHANGE) {
             invalidate_quality();
         } else if ((id == ID_CHK_ROI || id == ID_CHK_FULL || id == ID_CHK_ANA) && code == BN_CLICKED) {
             invalidate_quality();
+        } else if (id == ID_BTN_GEOMETRY) {
+            wchar_t file[1024] = L"";
+            OPENFILENAMEW ofn = {0};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hwnd;
+            ofn.lpstrFilter = L"Reference geometry (optional) (*.json)\0*.json\0";
+            ofn.lpstrFile = file;
+            ofn.nMaxFile = 1024;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetOpenFileNameW(&ofn)) SetWindowTextW(g_app.h_edit_geometry, file);
         } else if (id == ID_BTN_OPEN_PROJECT) {
             open_project(hwnd);
         } else if (id == ID_BTN_SAVE_PROJECT) {
@@ -1990,22 +2014,40 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 /* ---------------- CLI Mode ---------------- */
 
+static void write_utf8_stdout(const wchar_t *wmsg) {
+    if (!wmsg) return;
+    int need = WideCharToMultiByte(CP_UTF8, 0, wmsg, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) return;
+    char *utf8 = (char *)malloc((size_t)need);
+    if (!utf8) return;
+    WideCharToMultiByte(CP_UTF8, 0, wmsg, -1, utf8, need, NULL, NULL);
+    fwrite(utf8, 1, (size_t)(need - 1), stdout);
+    free(utf8);
+}
+
 static void cli_prog(int pct, const wchar_t *msg, void *ud) {
     (void)ud;
-    fwprintf(stdout, L"[%3d%%] %ls\n", pct, msg ? msg : L"");
+    fprintf(stdout, "[%3d%%] ", pct);
+    write_utf8_stdout(msg ? msg : L"");
+    fputc('\n', stdout);
     fflush(stdout);
 }
 
 static void cli_log(const wchar_t *msg, void *ud) {
     (void)ud;
-    fwprintf(stdout, L"%ls\n", msg ? msg : L"");
+    write_utf8_stdout(msg ? msg : L"");
+    fputc('\n', stdout);
     fflush(stdout);
 }
 
-static int run_cli_mode(const wchar_t *in_dir, const wchar_t *out_dir, int mode, const wchar_t *poly_file, int ref_idx, int clear_masks) {
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
-        freopen("CONOUT$", "w", stdout);
-        freopen("CONOUT$", "w", stderr);
+static int run_cli_mode(const wchar_t *in_dir, const wchar_t *out_dir, int mode, const wchar_t *poly_file, int ref_idx, int clear_masks, int clear_scene_masks, const wchar_t *geometry_file) {
+    HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD t_out = (h_out && h_out != INVALID_HANDLE_VALUE) ? GetFileType(h_out) : FILE_TYPE_UNKNOWN;
+    HANDLE h_err = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD t_err = (h_err && h_err != INVALID_HANDLE_VALUE) ? GetFileType(h_err) : FILE_TYPE_UNKNOWN;
+    if ((t_out == FILE_TYPE_UNKNOWN || t_err == FILE_TYPE_UNKNOWN) && AttachConsole(ATTACH_PARENT_PROCESS)) {
+        if (t_out == FILE_TYPE_UNKNOWN) freopen("CONOUT$", "w", stdout);
+        if (t_err == FILE_TYPE_UNKNOWN) freopen("CONOUT$", "w", stderr);
     }
     wchar_t pattern[1024];
     wcsncpy(pattern, in_dir, 1020); pattern[1020] = L'\0';
@@ -2059,8 +2101,12 @@ static int run_cli_mode(const wchar_t *in_dir, const wchar_t *out_dir, int mode,
     } else {
         cfg->n_sensor_masks = def_ns;
         for (int i = 0; i < def_ns; ++i) align_box_to_polygon(def_sen[i], &cfg->sensor_masks[i]);
-        cfg->n_scene_masks = def_nc;
-        for (int i = 0; i < def_nc; ++i) align_box_to_polygon(def_scn[i], &cfg->scene_masks[i]);
+        if (clear_scene_masks) {
+            cfg->n_scene_masks = 0;
+        } else {
+            cfg->n_scene_masks = def_nc;
+            for (int i = 0; i < def_nc; ++i) align_box_to_polygon(def_scn[i], &cfg->scene_masks[i]);
+        }
     }
 
     if (poly_file && poly_file[0]) {
@@ -2089,6 +2135,7 @@ static int run_cli_mode(const wchar_t *in_dir, const wchar_t *out_dir, int mode,
     cfg->f_init = 0.0;
     cfg->k1_init = -0.09;
     cfg->k2_init = 0.005;
+    cfg->reference_geometry_path = geometry_file;
     cfg->output_dir = out_dir;
     cfg->export_format = ALIGN_FMT_PNG;
     cfg->export_full = 1;
@@ -2137,15 +2184,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     (void)hPrev; (void)lpCmd;
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    int is_cli = 0, mode = ALIGN_MODE_3D_SURFACE, ref_idx = 0, clear_masks = 0;
-    const wchar_t *in_dir = NULL, *out_dir = NULL, *shot_path = NULL, *poly_file = NULL;
+    int is_cli = 0, mode = ALIGN_MODE_3D_SURFACE, ref_idx = 0, clear_masks = 0, clear_scene_masks = 0;
+    const wchar_t *in_dir = NULL, *out_dir = NULL, *shot_path = NULL, *poly_file = NULL, *geometry_file = NULL;
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--cli") == 0) is_cli = 1;
         else if (wcscmp(argv[i], L"--input") == 0 && i + 1 < argc) in_dir = argv[++i];
         else if (wcscmp(argv[i], L"--out") == 0 && i + 1 < argc) out_dir = argv[++i];
         else if (wcscmp(argv[i], L"--poly-file") == 0 && i + 1 < argc) poly_file = argv[++i];
+        else if (wcscmp(argv[i], L"--geometry") == 0 && i + 1 < argc) geometry_file = argv[++i];
         else if (wcscmp(argv[i], L"--ref") == 0 && i + 1 < argc) ref_idx = _wtoi(argv[++i]);
         else if (wcscmp(argv[i], L"--clear-masks") == 0) clear_masks = 1;
+        else if (wcscmp(argv[i], L"--clear-scene-masks") == 0) clear_scene_masks = 1;
         else if (wcscmp(argv[i], L"--mode") == 0 && i + 1 < argc) {
             i++;
             if (wcscmp(argv[i], L"2d") == 0) mode = ALIGN_MODE_2D_HOMOGRAPHY;
@@ -2153,7 +2202,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     }
 
     if (is_cli && in_dir && out_dir) {
-        int rc = run_cli_mode(in_dir, out_dir, mode, poly_file, ref_idx, clear_masks);
+        int rc = run_cli_mode(in_dir, out_dir, mode, poly_file, ref_idx, clear_masks, clear_scene_masks, geometry_file);
         LocalFree(argv);
         return rc;
     }
@@ -2187,6 +2236,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmd, int nShow) {
     );
     ShowWindow(hwnd, nShow);
     UpdateWindow(hwnd);
+    if (geometry_file) SetWindowTextW(g_app.h_edit_geometry, geometry_file);
 
     if (in_dir) {
         load_folder_w(in_dir, 0);

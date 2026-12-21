@@ -141,6 +141,30 @@ typedef struct {
     double val[3];
 } WEntry;
 
+static double robust_rho(double r, double delta, int loss_mode) {
+    if (loss_mode == 2) {
+        double q = r / delta;
+        return delta * delta * (sqrt(1.0 + q * q) - 1.0);
+    }
+    if (loss_mode == 1) {
+        double q = r / delta;
+        return 0.5 * delta * delta * log(1.0 + q * q);
+    }
+    return huber_rho(r, delta);
+}
+
+static double robust_weight(double r, double delta, int loss_mode) {
+    if (loss_mode == 2) {
+        double q = r / delta;
+        return 1.0 / sqrt(1.0 + q * q);
+    }
+    if (loss_mode == 1) {
+        double q = r / delta;
+        return 1.0 / (1.0 + q * q);
+    }
+    return huber_weight(r, delta);
+}
+
 static double eval_ba_cost(
     const BAProblem *prob, const double *Rmats,
     double f, double k1, double k2, const double *rvecs, const double *ts, const double *Xs
@@ -148,6 +172,7 @@ static double eval_ba_cost(
     (void)rvecs;
     double cost = 0.0;
     double cx = prob->intr->cx, cy = prob->intr->cy, delta = prob->huber_delta;
+    int uc = prob->use_cauchy;
     for (int i = 0; i < prob->n_obs; ++i) {
         int c = prob->obs_cam[i];
         int p = prob->obs_pt[i];
@@ -156,7 +181,21 @@ static double eval_ba_cost(
         project_one(Rmats + 9 * c, ts + 3 * c, Xs + 3 * p, f, cx, cy, k1, k2, &pu, &pv);
         double rx = (pu - prob->obs_uv[2 * i]) * w;
         double ry = (pv - prob->obs_uv[2 * i + 1]) * w;
-        cost += huber_rho(rx, delta) + huber_rho(ry, delta);
+        cost += robust_rho(rx, delta, uc) + robust_rho(ry, delta, uc);
+    }
+    if (prob->fix_intrinsics == 0 && prob->w_f > 0.0 && prob->prior_f > 0.0) {
+        double rf = prob->w_f * (f - prob->prior_f) / prob->prior_f;
+        cost += 0.5 * rf * rf;
+    }
+    if (prob->fix_intrinsics != 1) {
+        if (prob->w_k1 > 0.0) {
+            double rk1 = prob->w_k1 * (k1 - prob->prior_k1);
+            cost += 0.5 * rk1 * rk1;
+        }
+        if (prob->w_k2 > 0.0) {
+            double rk2 = prob->w_k2 * (k2 - prob->prior_k2);
+            cost += 0.5 * rk2 * rk2;
+        }
     }
     return cost;
 }
@@ -180,12 +219,20 @@ int ba_run_global(BAProblem *prob) {
         }
     }
 
+    int opt_f = (prob->fix_intrinsics == 0);
+    int opt_d = (prob->fix_intrinsics != 1);
+    int n_intr = (opt_f ? 1 : 0) + (opt_d ? 2 : 0);
+    int off_f = opt_f ? 0 : -1;
+    int off_k1 = opt_d ? (opt_f ? 1 : 0) : -1;
+    int off_k2 = opt_d ? (opt_f ? 2 : 1) : -1;
+    int uc = prob->use_cauchy;
+
     /* Camera block parameter layout:
-     * [0..2]: f, k1, k2
+     * [0..n_intr-1]: optional f, k1, k2
      * cam 1..N-1: rvec(3) + t(2 if scale_cam else 3) */
     int *cam_off = (int *)calloc((size_t)N, sizeof(int));
     int *cam_dof = (int *)calloc((size_t)N, sizeof(int));
-    int C = 3;
+    int C = n_intr;
     for (int c = 1; c < N; ++c) {
         cam_off[c] = C;
         cam_dof[c] = (c == scale_cam) ? 5 : 6;
@@ -288,8 +335,8 @@ int ba_run_global(BAProblem *prob) {
                 project_one(Rc, tc, Xm, f, cx, cy, k1, k2, &pu, &pv);
                 double rx = (pu - prob->obs_uv[2 * i]) * ws;
                 double ry = (pv - prob->obs_uv[2 * i + 1]) * ws;
-                double hx = huber_weight(rx, delta);
-                double hy = huber_weight(ry, delta);
+                double hx = robust_weight(rx, delta, uc);
+                double hy = robust_weight(ry, delta, uc);
                 double swx = sqrt(hx) * ws;
                 double swy = sqrt(hy) * ws;
                 double wrx = sqrt(hx) * rx;
@@ -301,16 +348,19 @@ int ba_run_global(BAProblem *prob) {
                 int nc = 0;
                 double tu, tv;
 
-                /* Intrinsics: f, k1, k2 */
+                /* Intrinsics: optional f, k1, k2 */
                 double eps_f = 1e-3, eps_k = 1e-6, eps_p = 1e-6;
-                project_one(Rc, tc, Xm, f + eps_f, cx, cy, k1, k2, &tu, &tv);
-                idx_c[nc] = 0; Jcx[nc] = (tu - pu) / eps_f * swx; Jcy[nc] = (tv - pv) / eps_f * swy; nc++;
+                if (opt_f) {
+                    project_one(Rc, tc, Xm, f + eps_f, cx, cy, k1, k2, &tu, &tv);
+                    idx_c[nc] = off_f; Jcx[nc] = (tu - pu) / eps_f * swx; Jcy[nc] = (tv - pv) / eps_f * swy; nc++;
+                }
+                if (opt_d) {
+                    project_one(Rc, tc, Xm, f, cx, cy, k1 + eps_k, k2, &tu, &tv);
+                    idx_c[nc] = off_k1; Jcx[nc] = (tu - pu) / eps_k * swx; Jcy[nc] = (tv - pv) / eps_k * swy; nc++;
 
-                project_one(Rc, tc, Xm, f, cx, cy, k1 + eps_k, k2, &tu, &tv);
-                idx_c[nc] = 1; Jcx[nc] = (tu - pu) / eps_k * swx; Jcy[nc] = (tv - pv) / eps_k * swy; nc++;
-
-                project_one(Rc, tc, Xm, f, cx, cy, k1, k2 + eps_k, &tu, &tv);
-                idx_c[nc] = 2; Jcx[nc] = (tu - pu) / eps_k * swx; Jcy[nc] = (tv - pv) / eps_k * swy; nc++;
+                    project_one(Rc, tc, Xm, f, cx, cy, k1, k2 + eps_k, &tu, &tv);
+                    idx_c[nc] = off_k2; Jcx[nc] = (tu - pu) / eps_k * swx; Jcy[nc] = (tv - pv) / eps_k * swy; nc++;
+                }
 
                 /* Pose (if cam != 0) */
                 if (c > 0) {
@@ -390,6 +440,28 @@ int ba_run_global(BAProblem *prob) {
             w_pt_len[m] = w_cur;
         }
 
+        /* Add pure L2 Gaussian priors on free intrinsics. */
+        if (opt_f && prob->w_f > 0.0 && prob->prior_f > 0.0) {
+            double j = prob->w_f / prob->prior_f;
+            double r = j * (f - prob->prior_f);
+            U[off_f * C + off_f] += j * j;
+            g_cam[off_f] -= j * r;
+        }
+        if (opt_d) {
+            if (prob->w_k1 > 0.0) {
+                double j = prob->w_k1;
+                double r = j * (k1 - prob->prior_k1);
+                U[off_k1 * C + off_k1] += j * j;
+                g_cam[off_k1] -= j * r;
+            }
+            if (prob->w_k2 > 0.0) {
+                double j = prob->w_k2;
+                double r = j * (k2 - prob->prior_k2);
+                U[off_k2 * C + off_k2] += j * j;
+                g_cam[off_k2] -= j * r;
+            }
+        }
+
         /* Try LM damping steps */
         int accepted = 0;
         for (int lm_try = 0; lm_try < 12; ++lm_try) {
@@ -449,9 +521,9 @@ int ba_run_global(BAProblem *prob) {
             }
 
             /* Construct trial parameters */
-            double f_new = clamp_d(f + d_cam[0], prob->intr->f_min, prob->intr->f_max);
-            double k1_new = clamp_d(k1 + d_cam[1], prob->intr->k1_min, prob->intr->k1_max);
-            double k2_new = clamp_d(k2 + d_cam[2], prob->intr->k2_min, prob->intr->k2_max);
+            double f_new = opt_f ? clamp_d(f + d_cam[off_f], prob->intr->f_min, prob->intr->f_max) : f;
+            double k1_new = opt_d ? clamp_d(k1 + d_cam[off_k1], prob->intr->k1_min, prob->intr->k1_max) : k1;
+            double k2_new = opt_d ? clamp_d(k2 + d_cam[off_k2], prob->intr->k2_min, prob->intr->k2_max) : k2;
             memcpy(rvecs_new, prob->rvecs, (size_t)(3 * N) * sizeof(double));
             memcpy(ts_new, prob->ts, (size_t)(3 * N) * sizeof(double));
             for (int c = 1; c < N; ++c) {
@@ -946,6 +1018,475 @@ int fit_quadratic_surface_c(
     free(pt_pair);
     free(pa_raw);
     return rc;
+}
+
+typedef struct { double x, y; } Pt2D_C;
+
+static int cmp_pt2d(const void *a, const void *b) {
+    const Pt2D_C *pa = (const Pt2D_C *)a;
+    const Pt2D_C *pb = (const Pt2D_C *)b;
+    if (pa->x != pb->x) return (pa->x < pb->x) ? -1 : 1;
+    return (pa->y < pb->y) ? -1 : (pa->y > pb->y ? 1 : 0);
+}
+
+static double cross2d(Pt2D_C o, Pt2D_C a, Pt2D_C b) {
+    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+static double convex_hull_area_c(int n, const Pt2D_C *pts) {
+    if (n < 3) return 0.0;
+    Pt2D_C *p = (Pt2D_C *)malloc((size_t)n * sizeof(Pt2D_C));
+    Pt2D_C *h = (Pt2D_C *)malloc((size_t)(2 * n) * sizeof(Pt2D_C));
+    if (!p || !h) { free(p); free(h); return 0.0; }
+    memcpy(p, pts, (size_t)n * sizeof(Pt2D_C));
+    qsort(p, (size_t)n, sizeof(Pt2D_C), cmp_pt2d);
+    int k = 0;
+    for (int i = 0; i < n; ++i) {
+        while (k >= 2 && cross2d(h[k - 2], h[k - 1], p[i]) <= 0.0) k--;
+        h[k++] = p[i];
+    }
+    int t = k + 1;
+    for (int i = n - 2; i >= 0; --i) {
+        while (k >= t && cross2d(h[k - 2], h[k - 1], p[i]) <= 0.0) k--;
+        h[k++] = p[i];
+    }
+    int m = k - 1;
+    double area2 = 0.0;
+    for (int i = 0; i < m; ++i) {
+        int j = (i + 1) % m;
+        area2 += h[i].x * h[j].y - h[j].x * h[i].y;
+    }
+    free(p);
+    free(h);
+    return 0.5 * fabs(area2);
+}
+
+static double percentile_copy_c(int n, const double *vals, double pct) {
+    if (n <= 0) return 0.0;
+    double *tmp = (double *)malloc((size_t)n * sizeof(double));
+    if (!tmp) return 0.0;
+    memcpy(tmp, vals, (size_t)n * sizeof(double));
+    qsort(tmp, (size_t)n, sizeof(double), cmp_double);
+    double idx = (pct / 100.0) * (double)(n - 1);
+    int lo = (int)floor(idx);
+    int hi = (lo + 1 < n) ? lo + 1 : n - 1;
+    double t = idx - (double)lo;
+    double out = tmp[lo] * (1.0 - t) + tmp[hi] * t;
+    free(tmp);
+    return out;
+}
+
+static double eval_rho_c(const double c[6], double x, double y) {
+    return c[0] + c[1] * x + c[2] * y + c[3] * x * x + c[4] * x * y + c[5] * y * y;
+}
+
+int fit_static_inverse_depth_plane_c(
+    int n_pts,
+    const double *X_ba,
+    double f, double cx, double cy,
+    double sx1, double sy1, double sx2, double sy2,
+    int img_w, int img_h,
+    double out_coef[6],
+    double *out_rho_med,
+    double *out_perim_spread,
+    int *out_n_valid,
+    int *out_n_perim
+) {
+    if (n_pts < 3 || !X_ba || !out_coef) return -1;
+    double *xs = (double *)malloc((size_t)n_pts * sizeof(double));
+    double *ys = (double *)malloc((size_t)n_pts * sizeof(double));
+    double *rhos = (double *)malloc((size_t)n_pts * sizeof(double));
+    double *dists = (double *)malloc((size_t)n_pts * sizeof(double));
+    double *wd = (double *)malloc((size_t)n_pts * sizeof(double));
+    if (!xs || !ys || !rhos || !dists || !wd) {
+        free(xs); free(ys); free(rhos); free(dists); free(wd);
+        return -2;
+    }
+    double scale_d = fmax(120.0, 0.12 * (double)(img_w > img_h ? img_w : img_h));
+    int nv = 0;
+    for (int i = 0; i < n_pts; ++i) {
+        double X = X_ba[3 * i], Y = X_ba[3 * i + 1], Z = X_ba[3 * i + 2];
+        if (!isfinite(X) || !isfinite(Y) || !isfinite(Z) || Z <= 0.1) continue;
+        double x = X / Z, y = Y / Z, rho = 1.0 / Z;
+        double u = f * x + cx, v = f * y + cy;
+        double dx = fmax(0.0, fmax(sx1 - u, u - sx2));
+        double dy = fmax(0.0, fmax(sy1 - v, v - sy2));
+        double d = hypot(dx, dy);
+        xs[nv] = x; ys[nv] = y; rhos[nv] = rho; dists[nv] = d;
+        wd[nv] = 1.0 / (1.0 + (d / scale_d) * (d / scale_d));
+        nv++;
+    }
+    if (nv < 3) {
+        free(xs); free(ys); free(rhos); free(dists); free(wd);
+        return -3;
+    }
+    double rho_med = median_copy(nv, rhos);
+    double *abs_dev = (double *)malloc((size_t)nv * sizeof(double));
+    if (!abs_dev) {
+        free(xs); free(ys); free(rhos); free(dists); free(wd);
+        return -2;
+    }
+    for (int i = 0; i < nv; ++i) abs_dev[i] = fabs(rhos[i] - rho_med);
+    double mad_rho = 1.4826 * median_copy(nv, abs_dev);
+    free(abs_dev);
+
+    double delta = fmax(fmax(0.01 * fabs(rho_med), 0.08 * mad_rho), 1e-6);
+    double c3[3] = {rho_med, 0.0, 0.0};
+    for (int it = 0; it < 8; ++it) {
+        double ATA[9] = {0}, ATb[3] = {0};
+        for (int i = 0; i < nv; ++i) {
+            double row[3] = {1.0, xs[i], ys[i]};
+            double pred = c3[0] + c3[1] * xs[i] + c3[2] * ys[i];
+            double r = fabs(pred - rhos[i]);
+            double hw = (r <= delta) ? 1.0 : (delta / fmax(r, 1e-12));
+            double wt = wd[i] * hw;
+            for (int a = 0; a < 3; ++a) {
+                ATb[a] += wt * row[a] * rhos[i];
+                for (int b = 0; b < 3; ++b) ATA[a * 3 + b] += wt * row[a] * row[b];
+            }
+        }
+        for (int a = 0; a < 3; ++a) ATA[a * 3 + a] += 1e-10;
+        double sol[3];
+        if (solve_linear_dense(3, ATA, ATb, sol) == 0 &&
+            isfinite(sol[0]) && isfinite(sol[1]) && isfinite(sol[2])) {
+            c3[0] = sol[0]; c3[1] = sol[1]; c3[2] = sol[2];
+        }
+    }
+
+    int roi_ok = 1;
+    for (int iy = 0; iy < 5; ++iy) {
+        double y = ((sy1 + (sy2 - sy1) * (double)iy / 4.0) - cy) / f;
+        for (int ix = 0; ix < 5; ++ix) {
+            double x = ((sx1 + (sx2 - sx1) * (double)ix / 4.0) - cx) / f;
+            double rv = c3[0] + c3[1] * x + c3[2] * y;
+            if (!isfinite(rv) || rv <= 0.1 * fabs(rho_med)) roi_ok = 0;
+        }
+    }
+    if (!roi_ok) {
+        c3[0] = rho_med; c3[1] = 0.0; c3[2] = 0.0;
+    }
+
+    double *rho_near = (double *)malloc((size_t)nv * sizeof(double));
+    int n_near = 0;
+    if (rho_near) {
+        for (int i = 0; i < nv; ++i) {
+            if (dists[i] <= 1.5 * scale_d) rho_near[n_near++] = rhos[i];
+        }
+    }
+    double spread = 0.0;
+    if (rho_near && n_near >= 5) {
+        double nmed = median_copy(n_near, rho_near);
+        double q25 = percentile_copy_c(n_near, rho_near, 25.0);
+        double q75 = percentile_copy_c(n_near, rho_near, 75.0);
+        spread = (q75 - q25) / fmax(fabs(nmed), 1e-12);
+    } else {
+        double q25 = percentile_copy_c(nv, rhos, 25.0);
+        double q75 = percentile_copy_c(nv, rhos, 75.0);
+        spread = (q75 - q25) / fmax(fabs(rho_med), 1e-12);
+    }
+    free(rho_near);
+    free(xs); free(ys); free(rhos); free(dists); free(wd);
+
+    out_coef[0] = c3[0]; out_coef[1] = c3[1]; out_coef[2] = c3[2];
+    out_coef[3] = 0.0;   out_coef[4] = 0.0;   out_coef[5] = 0.0;
+    if (out_rho_med) *out_rho_med = rho_med;
+    if (out_perim_spread) *out_perim_spread = spread;
+    if (out_n_valid) *out_n_valid = nv;
+    if (out_n_perim) *out_n_perim = n_near;
+    return 0;
+}
+
+static int intersect_ray_surface_c(
+    const double C[3], const double v[3], const double c[6], int is_quad,
+    double f, double cx, double cy, double *u_out, double *v_out
+) {
+    double nx = c[1], ny = c[2], nz = c[0];
+    double denom = nx * v[0] + ny * v[1] + nz * v[2];
+    if (fabs(denom) <= 1e-12) return 0;
+    double num = 1.0 - (nx * C[0] + ny * C[1] + nz * C[2]);
+    double lam = num / denom;
+    if (is_quad) {
+        for (int it = 0; it < 4; ++it) {
+            double X = C[0] + lam * v[0];
+            double Y = C[1] + lam * v[1];
+            double Z = C[2] + lam * v[2];
+            if (!isfinite(Z) || Z <= 1e-8) return 0;
+            double x = X / Z, y = Y / Z;
+            double rho = eval_rho_c(c, x, y);
+            double rx = c[1] + 2.0 * c[3] * x + c[4] * y;
+            double ry = c[2] + c[4] * x + 2.0 * c[5] * y;
+            double F = Z * rho - 1.0;
+            double Fp = v[2] * rho + rx * (v[0] - x * v[2]) + ry * (v[1] - y * v[2]);
+            if (!isfinite(Fp) || fabs(Fp) <= 1e-12) return 0;
+            double delta = F / Fp;
+            double cap = 0.5 * fmax(fabs(lam), 1.0);
+            delta = clamp_d(delta, -cap, cap);
+            lam -= delta;
+        }
+    }
+    double X = C[0] + lam * v[0];
+    double Y = C[1] + lam * v[1];
+    double Z = C[2] + lam * v[2];
+    if (!isfinite(X) || !isfinite(Y) || !isfinite(Z) || Z <= 1e-8) return 0;
+    *u_out = f * (X / Z) + cx;
+    *v_out = f * (Y / Z) + cy;
+    return isfinite(*u_out) && isfinite(*v_out);
+}
+
+static double eval_kin_res_one_c(
+    const KinematicTripletC *o, const double c[6], int is_quad, double f, double cx, double cy
+) {
+    double ua, va, ub, vb, uc, vc;
+    if (!intersect_ray_surface_c(o->Ca, o->va, c, is_quad, f, cx, cy, &ua, &va) ||
+        !intersect_ray_surface_c(o->Cb, o->vb, c, is_quad, f, cx, cy, &ub, &vb) ||
+        !intersect_ray_surface_c(o->Cc, o->vc, c, is_quad, f, cx, cy, &uc, &vc)) {
+        return 100.0;
+    }
+    double dx = ub - o->alpha * ua - o->beta * uc;
+    double dy = vb - o->alpha * va - o->beta * vc;
+    double r = dx * o->e_hat[0] + dy * o->e_hat[1];
+    return isfinite(r) ? r : 100.0;
+}
+
+static double eval_kin_cost_c(
+    int n_dof, int n_obs, const KinematicTripletC *obs,
+    const double c[6], const double ax[9], const double ay[9], const double rho_ref[9],
+    double w_anchor, double max_par, double w_curv_den,
+    double f, double cx, double cy, double delta
+) {
+    int is_quad = (n_dof == 6);
+    double cost = 0.0;
+    for (int i = 0; i < n_obs; ++i) {
+        double r = eval_kin_res_one_c(&obs[i], c, is_quad, f, cx, cy);
+        cost += robust_rho(r, delta, 2);
+    }
+    for (int i = 0; i < 9; ++i) {
+        double r = w_anchor * (eval_rho_c(c, ax[i], ay[i]) - rho_ref[i]) * max_par;
+        cost += robust_rho(r, delta, 2);
+    }
+    if (is_quad && w_curv_den > 0.0) {
+        for (int a = 3; a < 6; ++a) {
+            double r = 0.5 * c[a] / w_curv_den;
+            cost += robust_rho(r, delta, 2);
+        }
+    }
+    return cost;
+}
+
+static void run_kin_lm_c(
+    int n_dof, int n_obs, const KinematicTripletC *obs,
+    const double ax[9], const double ay[9], const double rho_ref[9],
+    double w_anchor, double max_par, double w_curv_den,
+    double f, double cx, double cy, double c[6]
+) {
+    double delta = 1.5;
+    double lambda = 1e-3;
+    int is_quad = (n_dof == 6);
+    double cost = eval_kin_cost_c(n_dof, n_obs, obs, c, ax, ay, rho_ref, w_anchor, max_par, w_curv_den, f, cx, cy, delta);
+
+    for (int it = 0; it < 50; ++it) {
+        double H[36] = {0}, g[6] = {0};
+        for (int i = 0; i < n_obs; ++i) {
+            double r = eval_kin_res_one_c(&obs[i], c, is_quad, f, cx, cy);
+            double hw = robust_weight(r, delta, 2);
+            double J[6] = {0};
+            for (int a = 0; a < n_dof; ++a) {
+                double eps = fmax(1e-7, 1e-6 * fabs(c[a]));
+                double cp[6];
+                memcpy(cp, c, sizeof(cp));
+                cp[a] += eps;
+                double rp = eval_kin_res_one_c(&obs[i], cp, is_quad, f, cx, cy);
+                J[a] = (rp - r) / eps;
+            }
+            for (int a = 0; a < n_dof; ++a) {
+                g[a] -= hw * J[a] * r;
+                for (int b = 0; b < n_dof; ++b) H[a * n_dof + b] += hw * J[a] * J[b];
+            }
+        }
+        for (int i = 0; i < 9; ++i) {
+            double r = w_anchor * (eval_rho_c(c, ax[i], ay[i]) - rho_ref[i]) * max_par;
+            double hw = robust_weight(r, delta, 2);
+            double basis[6] = {1.0, ax[i], ay[i], ax[i] * ax[i], ax[i] * ay[i], ay[i] * ay[i]};
+            double sc = w_anchor * max_par;
+            for (int a = 0; a < n_dof; ++a) {
+                double ja = sc * basis[a];
+                g[a] -= hw * ja * r;
+                for (int b = 0; b < n_dof; ++b) H[a * n_dof + b] += hw * ja * (sc * basis[b]);
+            }
+        }
+        if (is_quad && w_curv_den > 0.0) {
+            double sc = 0.5 / w_curv_den;
+            for (int a = 3; a < 6; ++a) {
+                double r = sc * c[a];
+                double hw = robust_weight(r, delta, 2);
+                g[a] -= hw * sc * r;
+                H[a * n_dof + a] += hw * sc * sc;
+            }
+        }
+
+        int accepted = 0;
+        for (int t = 0; t < 10; ++t) {
+            double Hd[36], gd[6], dc[6];
+            memcpy(Hd, H, sizeof(Hd));
+            memcpy(gd, g, sizeof(gd));
+            for (int a = 0; a < n_dof; ++a) {
+                double d = Hd[a * n_dof + a];
+                Hd[a * n_dof + a] = d + lambda * (d > 1e-8 ? d : 1.0) + 1e-10;
+            }
+            if (solve_linear_dense(n_dof, Hd, gd, dc) != 0) {
+                lambda *= 10.0;
+                continue;
+            }
+            double cn[6] = {0};
+            for (int a = 0; a < n_dof; ++a) cn[a] = c[a] + dc[a];
+            double cost_n = eval_kin_cost_c(n_dof, n_obs, obs, cn, ax, ay, rho_ref, w_anchor, max_par, w_curv_den, f, cx, cy, delta);
+            if (isfinite(cost_n) && cost_n < cost) {
+                double rel = (cost - cost_n) / (cost + 1e-12);
+                memcpy(c, cn, sizeof(cn));
+                cost = cost_n;
+                lambda = clamp_d(lambda * 0.3, 1e-8, 1e12);
+                accepted = 1;
+                if (rel < 1e-7) it = 50;
+                break;
+            } else {
+                lambda *= 5.0;
+            }
+        }
+        if (!accepted) break;
+    }
+    if (!is_quad) { c[3] = 0.0; c[4] = 0.0; c[5] = 0.0; }
+}
+
+int fit_kinematic_inverse_depth_c(
+    int n_obs,
+    const KinematicTripletC *obs,
+    const double c_static[6],
+    double f, double cx, double cy,
+    double sx1, double sy1, double sx2, double sy2,
+    double subject_area,
+    double out_coef[6],
+    KinematicFitStatsC *out_stats
+) {
+    if (n_obs < 15 || !obs || !c_static || !out_coef || !out_stats) return -1;
+    double ax[9], ay[9], rho_ref[9];
+    int k = 0;
+    for (int iy = 0; iy < 3; ++iy) {
+        double y = ((sy1 + (sy2 - sy1) * (double)iy / 2.0) - cy) / f;
+        for (int ix = 0; ix < 3; ++ix) {
+            double x = ((sx1 + (sx2 - sx1) * (double)ix / 2.0) - cx) / f;
+            ax[k] = x; ay[k] = y;
+            rho_ref[k] = eval_rho_c(c_static, x, y);
+            k++;
+        }
+    }
+    double max_par = 0.0;
+    for (int i = 0; i < n_obs; ++i) {
+        if (obs[i].s_trip > max_par) max_par = obs[i].s_trip;
+    }
+    double w_anchor = 0.08 * sqrt((double)n_obs) / 9.0;
+
+    double *res_abs = (double *)malloc((size_t)n_obs * sizeof(double));
+    Pt2D_C *inl_pts = (Pt2D_C *)malloc((size_t)n_obs * sizeof(Pt2D_C));
+    if (!res_abs || !inl_pts) {
+        free(res_abs); free(inl_pts);
+        return -2;
+    }
+
+    for (int i = 0; i < n_obs; ++i) {
+        res_abs[i] = fabs(eval_kin_res_one_c(&obs[i], c_static, 0, f, cx, cy));
+    }
+    double static_med = median_copy(n_obs, res_abs);
+
+    double c_pl[6];
+    memcpy(c_pl, c_static, sizeof(c_pl));
+    run_kin_lm_c(3, n_obs, obs, ax, ay, rho_ref, w_anchor, max_par, 0.0, f, cx, cy, c_pl);
+
+    /* Validate plane positivity over 7x7 subject grid. */
+    int pl_ok = 1;
+    for (int iy = 0; iy < 7; ++iy) {
+        double y = ((sy1 + (sy2 - sy1) * (double)iy / 6.0) - cy) / f;
+        for (int ix = 0; ix < 7; ++ix) {
+            double x = ((sx1 + (sx2 - sx1) * (double)ix / 6.0) - cx) / f;
+            double rv = eval_rho_c(c_pl, x, y);
+            if (!isfinite(rv) || rv <= 1e-8) pl_ok = 0;
+        }
+    }
+    if (!pl_ok) memcpy(c_pl, c_static, sizeof(c_pl));
+
+    int n_inl = 0;
+    for (int i = 0; i < n_obs; ++i) {
+        double e = fabs(eval_kin_res_one_c(&obs[i], c_pl, 0, f, cx, cy));
+        res_abs[i] = e;
+        if (e < 3.0) {
+            inl_pts[n_inl].x = obs[i].u_ref;
+            inl_pts[n_inl].y = obs[i].v_ref;
+            n_inl++;
+        }
+    }
+    double pl_med = median_copy(n_obs, res_abs);
+    double pl_p90 = percentile_copy_c(n_obs, res_abs, 90.0);
+    double cov = (n_inl >= 3 && subject_area > 1.0) ? (convex_hull_area_c(n_inl, inl_pts) / subject_area) : 0.0;
+
+    int is_quad = 0;
+    double best_c[6];
+    memcpy(best_c, c_pl, sizeof(best_c));
+    double best_med = pl_med, best_p90 = pl_p90;
+    int best_inl = n_inl;
+
+    if (n_inl >= 60 && cov >= 0.25) {
+        double rho_pl_grid[9];
+        for (int i = 0; i < 9; ++i) rho_pl_grid[i] = eval_rho_c(c_pl, ax[i], ay[i]);
+        double rho_med_pl = median_copy(9, rho_pl_grid);
+        double curv_den = fmax(fabs(rho_med_pl), 1e-6);
+
+        double c_q[6];
+        memcpy(c_q, c_pl, sizeof(c_q));
+        run_kin_lm_c(6, n_obs, obs, ax, ay, rho_ref, w_anchor, max_par, curv_den, f, cx, cy, c_q);
+
+        int q_ok = 1;
+        for (int iy = 0; iy < 7; ++iy) {
+            double y = ((sy1 + (sy2 - sy1) * (double)iy / 6.0) - cy) / f;
+            for (int ix = 0; ix < 7; ++ix) {
+                double x = ((sx1 + (sx2 - sx1) * (double)ix / 6.0) - cx) / f;
+                double rv = eval_rho_c(c_q, x, y);
+                if (!isfinite(rv) || rv < 0.30 * fabs(rho_med_pl) || rv > 2.50 * fabs(rho_med_pl)) q_ok = 0;
+            }
+        }
+        if (q_ok) {
+            int qi = 0;
+            for (int i = 0; i < n_obs; ++i) {
+                double e = fabs(eval_kin_res_one_c(&obs[i], c_q, 1, f, cx, cy));
+                res_abs[i] = e;
+                if (e < 3.0) qi++;
+            }
+            double q_med = median_copy(n_obs, res_abs);
+            double q_p90 = percentile_copy_c(n_obs, res_abs, 90.0);
+            int med_ok = (q_med <= 0.88 * pl_med && (pl_med - q_med) >= 0.15);
+            int p90_ok = (q_med <= 0.88 * pl_med && q_p90 <= 0.75 * pl_p90 && (pl_p90 - q_p90) >= 0.50);
+            if (med_ok || p90_ok) {
+                is_quad = 1;
+                memcpy(best_c, c_q, sizeof(best_c));
+                best_med = q_med;
+                best_p90 = q_p90;
+                best_inl = qi;
+            }
+        }
+    }
+
+    free(res_abs);
+    free(inl_pts);
+
+    memcpy(out_coef, best_c, sizeof(best_c));
+    out_stats->is_quad = is_quad;
+    out_stats->n_triplets = n_obs;
+    out_stats->n_inliers = best_inl;
+    out_stats->coverage_frac = cov;
+    out_stats->kin_med_px = best_med;
+    out_stats->kin_p90_px = best_p90;
+    out_stats->plane_med_px = pl_med;
+    out_stats->static_med_px = static_med;
+    out_stats->max_parallax_px = max_par;
+    return 0;
 }
 
 int write_pdf_from_jpeg_c(

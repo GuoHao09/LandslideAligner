@@ -31,28 +31,54 @@ def run_cmd(args, env, capture=False):
     return res
 
 
+def resolve_opencv_dir(explicit_dir: str | None) -> Path:
+    if explicit_dir:
+        p = Path(explicit_dir)
+        if (p / "OpenCVConfig.cmake").exists():
+            return p
+        raise RuntimeError(f"OpenCVConfig.cmake not found in {p}")
+    if (OCV_ROOT / "OpenCVConfig.cmake").exists():
+        return OCV_ROOT
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(WORK_DIR),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        common_git = Path(res.stdout.strip())
+        if not common_git.is_absolute():
+            common_git = (WORK_DIR / common_git).resolve()
+        candidate = common_git.parent / "c_app" / "third_party" / "opencv_static"
+        if (candidate / "OpenCVConfig.cmake").exists():
+            print(f"Using OpenCV static library from main repo: {candidate}", flush=True)
+            return candidate
+    except Exception:
+        pass
+    raise RuntimeError(f"OpenCVConfig.cmake not found in {OCV_ROOT} (pass --opencv-dir)")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build standalone LandslideAligner.exe")
     parser.add_argument("--keep-build", action="store_true", help="Keep temporary build directory")
+    parser.add_argument("--opencv-dir", default=None, help="Path to opencv_static directory")
     args = parser.parse_args()
 
     if not (UCRT_BIN / "gcc.exe").exists():
         raise RuntimeError(f"MinGW-w64 UCRT64 toolchain not found at {UCRT_BIN}")
 
-    if not (OCV_ROOT / "OpenCVConfig.cmake").exists():
-        raise RuntimeError(f"OpenCVConfig.cmake not found in {OCV_ROOT}")
+    ocv_root = resolve_opencv_dir(args.opencv_dir)
 
     env = os.environ.copy()
     env["PATH"] = str(UCRT_BIN) + os.pathsep + env.get("PATH", "")
 
-    build_dir = Path(tempfile.gettempdir()) / "LandslideAligner_build"
-    if build_dir.exists():
-        shutil.rmtree(build_dir, ignore_errors=True)
-    build_dir.mkdir(parents=True, exist_ok=True)
-    # Stage OpenCV static libs under an ASCII temp path because MinGW ld.exe
-    # mangles non-ASCII (Chinese) characters in absolute .a archive paths.
+    build_dir = Path(tempfile.mkdtemp(prefix="LandslideAligner_build_"))
+    # Both windres preprocessing and static linking need ASCII source/library paths.
     ocv_stage = build_dir / "opencv_static"
-    shutil.copytree(OCV_ROOT, ocv_stage)
+    shutil.copytree(ocv_root, ocv_stage)
+    source_stage = build_dir / "source"
+    shutil.copytree(C_APP_DIR, source_stage, ignore=shutil.ignore_patterns("third_party", "__pycache__", "build"))
 
     cmake = UCRT_BIN / "cmake.exe"
     ninja = UCRT_BIN / "ninja.exe"
@@ -64,7 +90,7 @@ def main():
     try:
         run_cmd([
             cmake,
-            "-S", C_APP_DIR.as_posix(),
+            "-S", source_stage.as_posix(),
             "-B", (build_dir / "out").as_posix(),
             "-G", "Ninja",
             f"-DCMAKE_MAKE_PROGRAM={ninja.as_posix()}",
